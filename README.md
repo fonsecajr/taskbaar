@@ -52,6 +52,7 @@ restart.
 | `[scroll] pace_ms` | `80` | Shortest time between two notches, in ms (0 to 1000). Tames smooth-scrolling mice. Overrides the speed. |
 | `[scroll] invert` | `false` | Wheel down scrolls toward Start. |
 | `[scroll] animation_ms` | `0` | Smooth the move (0 to 2000). `0` jumps. |
+| `[log] enabled` | `false` | Write `mod.log` (at once) and `crash.log` (from the next Explorer start). Turn it on to look into a problem, then off again. |
 
 ## How it works
 
@@ -84,8 +85,8 @@ Windows Taskbar Styler use.
   and the mod backs off on its own.
 - **Windows updates.** The mod anchors to the taskbar's XAML tree, not to fixed
   addresses. If it doesn't find what it expects, it stays idle and logs why.
-- **Logs** are in `%LOCALAPPDATA%\Taskbaar` (`mod.log`, `watch.log`,
-  `crash.log`).
+- **Logs** are in `%LOCALAPPDATA%\Taskbaar`. `watch.log` is always written;
+  `mod.log` and `crash.log` only with `[log] enabled = true`.
 
 ## Build from source
 

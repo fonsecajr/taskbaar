@@ -33,14 +33,14 @@ dependencies = [
 
 [[package]]
 name = "taskbaar-ctl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "taskbaar-mod"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
  "windows-core",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "taskbaar-testwin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
 ]

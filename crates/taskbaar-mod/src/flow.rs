@@ -30,7 +30,7 @@
 //! repeater and nobody else.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::Foundation::{Rect, Size};
@@ -696,6 +696,7 @@ pub fn fitted(asked: Size, available: Size) -> Size {
 /// how many items the layout has, and each item it placed with where (see
 /// `bounds`).
 pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size) -> (i32, Vec<(i32, Rect)>) {
+    let scan_began = std::time::Instant::now();
     let mut moved = Vec::new();
     let Some(element) = repeater.get::<IDependencyObject>() else {
         return (0, moved);
@@ -757,6 +758,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
             _ => others.push(class),
         }
     }
+    LAST_SCAN_MICROS.store(scan_began.elapsed().as_micros() as u64, Ordering::Relaxed);
     // The order the user wants: by default the running programs right after
     // the Start button; in each group, the taskbar's own order.
     let config = config::current();
@@ -956,8 +958,28 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
     let moving_text = if drawn == offset { String::new() } else { format!(" (drawn at {drawn:.0})") };
     let laid_out = total as usize + usize::from(tray.is_some()) + usize::from(start.is_some());
     let missing = (items as usize).saturating_sub(laid_out);
-    // Every arrangement says what it did: the ones that went wrong were always past a limit.
-    if log_it {
+    // An arrangement says what it did when the bar is new to the log or
+    // something happened; scrolling alone is the wheel's line. A line per
+    // notch was a write to the disk on the bar's thread at every notch.
+    let shape = Shape {
+        items: i64::from(items),
+        missing: missing as i64,
+        buttons: total as i64,
+        running: running as i64,
+        recycled: recycled as i64,
+        pitch: pitch as i64,
+        start: window.start.round() as i64,
+        end: window.end.round() as i64,
+        fits: window.capacity() as i64,
+    };
+    let eventful = !brought.is_empty() || followed.is_some();
+    let speak = {
+        let mut last = crate::lock(&LAST_SHAPE);
+        let speak = says_something(*last, shape, eventful);
+        *last = Some(shape);
+        speak
+    };
+    if speak && log_it {
         crate::log_info!(
             "flow: {items} items ({missing} with no button), {total} buttons ({running} running), {recycled} handed back, pitch {pitch}, window {:.0}..{:.0} fits {}, offset {:.0}{moving_text}: {shown_count} shown{others_text}{brought_text}{followed_text}\n     {text}",
             window.start,
@@ -965,7 +987,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
             window.capacity(),
             offset
         );
-    } else {
+    } else if speak {
         crate::log_info!(
             "flow: {items} items ({missing} with no button), {total} buttons ({running} running), {recycled} handed back, pitch {pitch}, window {:.0}..{:.0} fits {}, offset {:.0}{moving_text}: {shown_count} shown{others_text}{brought_text}{followed_text}",
             window.start,
@@ -1029,9 +1051,51 @@ pub fn forget(repeater: KeptRef) {
     }
 }
 
+/// What an arrangement's summary line says of the bar, without where it is
+/// scrolled to: the line is written when this changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shape {
+    pub items: i64,
+    pub missing: i64,
+    pub buttons: i64,
+    pub running: i64,
+    pub recycled: i64,
+    pub pitch: i64,
+    pub start: i64,
+    pub end: i64,
+    pub fits: i64,
+}
+
+/// Whether an arrangement's summary goes in the log: when the bar's shape is
+/// new, or something happened (a button brought into view, the active
+/// window's followed). A turn of the wheel alone is the wheel's line.
+pub(crate) fn says_something(last: Option<Shape>, now: Shape, eventful: bool) -> bool {
+    eventful || last != Some(now)
+}
+
+/// How long the last arrangement took reading the bar, in microseconds (see
+/// the arrange hook's timing).
+pub static LAST_SCAN_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// The shape the last summary line described.
+static LAST_SHAPE: Mutex<Option<Shape>> = Mutex::new(None);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape() -> Shape {
+        Shape { items: 42, missing: 12, buttons: 28, running: 8, recycled: 2, pitch: 44, start: 55, end: 1328, fits: 28 }
+    }
+
+    #[test]
+    fn the_summary_is_written_when_the_bar_changes_not_when_it_scrolls() {
+        assert!(says_something(None, shape(), false), "the first one");
+        assert!(!says_something(Some(shape()), shape(), false), "the same bar, scrolled or not");
+        assert!(says_something(Some(shape()), Shape { running: 9, ..shape() }, false), "one more running");
+        assert!(says_something(Some(shape()), Shape { fits: 27, ..shape() }, false), "the window shrank");
+        assert!(says_something(Some(shape()), shape(), true), "a button brought into view");
+    }
 
     /// The stretch of a 1728-pixel-tall bar, as this machine's has it.
     fn window() -> Window {

@@ -56,6 +56,7 @@ entende é ignorada e anotada no log; o valor anterior continua valendo.
 | `[scroll] buttons_per_notch` | `3` | Quantos botões cada passo da roda pula (1 a 20). |
 | `[scroll] invert` | `false` | Roda para baixo vai em direção ao Iniciar. |
 | `[scroll] animation_ms` | `0` | Suavizar a mudança de lugar (0 a 2000). `0` = salto seco. |
+| `[log] enabled` | `false` | Gravar o `mod.log` (na hora) e o `crash.log` (a partir do próximo início do Explorer). Ligue para investigar um problema e desligue depois. |
 | `[scroll] pace_ms` | `80` | Intervalo mínimo entre dois passos da roda, em ms (0 a 1000). Segura mouses de rolagem suave (Logi Options+), que mandam um passo a cada ~15 ms. `0` = todo passo conta. |
 
 ## Comandos
@@ -152,8 +153,10 @@ funciona para qualquer app, inclusive os da Store.
 
 ## Onde olhar quando algo não bate
 
-- `%LOCALAPPDATA%\Taskbaar\mod.log` — o log do mod (uma linha por arrumação da
-  barra; `taskbaar-ctl log -f` segue).
+Com `[log] enabled = true` no `config.toml` (desligado por padrão):
+
+- `%LOCALAPPDATA%\Taskbaar\mod.log` — o log do mod (o que muda na barra;
+  `taskbaar-ctl log -f` segue).
 - `%LOCALAPPDATA%\Taskbaar\watch.log` — o que o vigia fez.
 - `%LOCALAPPDATA%\Taskbaar\crash.log` — toda exceção de primeira chance no
   `explorer.exe`, com módulo e deslocamento dos endereços de retorno.

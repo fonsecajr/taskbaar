@@ -54,6 +54,10 @@ pub struct Config {
     /// milliseconds: a wheel that sends more (smooth scrolling) moves no
     /// faster. 0 lets every notch through.
     pub pace_ms: u32,
+    /// `mod.log` and `crash.log` are written. Off by default: every line is
+    /// a write to the disk from explorer.exe. Turned on to look into a
+    /// problem.
+    pub log: bool,
 }
 
 impl Config {
@@ -65,12 +69,14 @@ impl Config {
         invert: false,
         animation_ms: 0,
         pace_ms: 80,
+        log: false,
     };
 
     fn describe(&self) -> String {
         format!(
-            "running_first={} follow_active={} buttons_per_notch={} invert={} animation_ms={} pace_ms={}",
-            self.running_first, self.follow_active, self.buttons_per_notch, self.invert, self.animation_ms, self.pace_ms
+            "running_first={} follow_active={} buttons_per_notch={} invert={} animation_ms={} pace_ms={} log={}",
+            self.running_first, self.follow_active, self.buttons_per_notch, self.invert, self.animation_ms, self.pace_ms,
+            self.log
         )
     }
 }
@@ -120,6 +126,8 @@ pub fn current() -> Config {
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let (config, unknown) = parse(&text, read.config);
+            // Before the line below: it is written only if the log is on.
+            crate::log::set_enabled(config.log || crate::host::is_probe());
             if unknown.is_empty() {
                 crate::log_info!("config: {shown}: {}", config.describe());
             } else {
@@ -133,6 +141,16 @@ pub fn current() -> Config {
         }
     }
     read.config
+}
+
+/// Whether the settings file turns the log on, read once without writing
+/// anything: for the log's start, before the settings are in effect.
+pub fn log_wanted() -> bool {
+    path().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|text| log_wanted_in(&text))
+}
+
+fn log_wanted_in(text: &str) -> bool {
+    parse(text, Config::DEFAULT).0.log
 }
 
 /// Where the settings are: `%APPDATA%\taskbaar\config.toml`.
@@ -204,6 +222,10 @@ fn parse(text: &str, previous: Config) -> (Config, Vec<String>) {
                 Some(found) => named_speed = Some(found),
                 None => unknown.push(numbered("speed needs \"slow\", \"medium\" or \"fast\"")),
             },
+            ("log", "enabled") => match boolean(value) {
+                Some(found) => config.log = found,
+                None => unknown.push(numbered("enabled needs true or false")),
+            },
             _ => unknown.push(format!("line {}: [{section}] {}", number + 1, key.1)),
         }
     }
@@ -237,6 +259,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_log_is_off_unless_the_file_turns_it_on() {
+        assert!(!Config::DEFAULT.log, "off by default");
+        assert!(!parse("[scroll]\ninvert = true\n", Config::DEFAULT).0.log, "a file that doesn't say");
+        let (on, unknown) = parse("[log]\nenabled = true # for a bug report\n", Config::DEFAULT);
+        assert!(on.log && unknown.is_empty());
+        assert!(!parse("[log]\nenabled = false\n", on).0.log, "and back off");
+        assert!(log_wanted_in("[log]\nenabled = true\n"));
+        assert!(!log_wanted_in("[log]\nenabled = maybe\n"));
+    }
+
+    #[test]
     fn what_the_file_says_goes() {
         let text = "\n\
             # Taskbaar\n\
@@ -252,7 +285,7 @@ mod tests {
         assert_eq!(unknown, Vec::<String>::new());
         assert_eq!(
             config,
-            Config { running_first: false, follow_active: true, buttons_per_notch: 5, invert: true, animation_ms: 150, pace_ms: 120 }
+            Config { running_first: false, follow_active: true, buttons_per_notch: 5, invert: true, animation_ms: 150, pace_ms: 120, log: false }
         );
     }
 

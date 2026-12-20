@@ -76,7 +76,13 @@ static LAST_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// Starts watching. Never undone: taking a handler out while a thread is in it
 /// is a crash of its own, and this one costs nothing while nothing is thrown.
+///
+/// With the log off (see `log`), nothing: the log turned on later writes
+/// `crash.log` from the next start of explorer.exe.
 pub fn install() {
+    if !crate::log::enabled() {
+        return;
+    }
     let mut guard = crate::lock(&SINK);
     if guard.is_some() {
         return;

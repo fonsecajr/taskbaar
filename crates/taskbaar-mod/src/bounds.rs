@@ -21,6 +21,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use windows::Foundation::Rect;
+use windows::Win32::System::Threading::{AcquireSRWLockExclusive, ReleaseSRWLockExclusive, SRWLOCK};
 
 /// Where the bounds and the event are, from the interface the layout's
 /// overrides are called on.
@@ -36,6 +37,9 @@ pub struct Reach {
     pub quiet: usize,
     /// The code that raises the event (`event<delegate<>>::operator()`).
     pub raise: usize,
+    /// The event's lock, from the event: without it the event isn't
+    /// silenced for the native arrangement (see `silence`).
+    pub lock: Option<usize>,
 }
 
 /// `add rcx, imm8` then the first `call rel32` after it: how far the
@@ -57,6 +61,63 @@ pub fn bounds_and_event(code: &[u8], at: usize) -> Option<(usize, usize, usize, 
     let quiet = usize::from(code[raise_at + 3]);
     let event = usize::from(code[raise_at + 9]);
     Some((bounds, event, quiet, relative(code, at, raise_at + 10)?))
+}
+
+/// In the code that raises the event (`event<delegate<>>::operator()`): where
+/// its lock is, from the event. The list of handlers is the event's first
+/// word, copied under that lock (`mov r14, rcx; ...; add rcx, lock; call
+/// AcquireSRWLockExclusive; mov rax, [r14]; ...; lea rcx, [r14 + lock]`).
+pub fn event_lock(code: &[u8]) -> Option<usize> {
+    let keep = find_one(code, &[0x4C, 0x8B, 0xF1])?;
+    let add = find_one(code, &[0x48, 0x83, 0xC1])?;
+    let lock = usize::from(*code.get(add + 3)?);
+    let read = find_one(code, &[0x49, 0x8B, 0x06])?;
+    let release = find_one(code, &[0x49, 0x8D, 0x4E])?;
+    let in_order = keep < add && add < read && read < release;
+    let calls = *code.get(add + 4)? == 0xE8 && *code.get(release + 4)? == 0xE8;
+    (in_order && calls && usize::from(*code.get(release + 3)?) == lock).then_some(lock)
+}
+
+/// An event emptied of its handlers for the native arrangement, so that its
+/// raising of the event (with the native layout's places) costs nothing and
+/// tells explorer.exe nothing; `restore` gives them back.
+#[derive(Debug)]
+pub struct Silenced {
+    event: usize,
+    lock: usize,
+    handlers: usize,
+}
+
+/// Empties the event at `event` (its lock `lock` bytes on) of its handlers.
+///
+/// # Safety
+/// `event` must be a C++/WinRT `event<delegate<>>` whose lock is at `lock`.
+pub unsafe fn silence_at(event: usize, lock: usize) -> Silenced {
+    let srw = (event + lock) as *mut SRWLOCK;
+    AcquireSRWLockExclusive(srw);
+    let slot = event as *mut usize;
+    let handlers = *slot;
+    *slot = 0;
+    ReleaseSRWLockExclusive(srw);
+    Silenced { event, lock, handlers }
+}
+
+/// Gives the event back its handlers. One added while it was silent (none
+/// are, on the bar's thread, in the middle of an arrangement) would have
+/// started a list of its own: that one is kept out, and the log says so.
+///
+/// # Safety
+/// `silenced` must come from `silence_at` on an event that is still there.
+pub unsafe fn restore(silenced: Silenced) {
+    let srw = (silenced.event + silenced.lock) as *mut SRWLOCK;
+    AcquireSRWLockExclusive(srw);
+    let slot = silenced.event as *mut usize;
+    let added = *slot;
+    *slot = silenced.handlers;
+    ReleaseSRWLockExclusive(srw);
+    if added != 0 {
+        crate::log_error!("bounds: a handler was added to the layout's event while it was silent: it is left out");
+    }
 }
 
 /// Where a `call rel32` at `call` (an offset into `code`, loaded at `at`) goes.
@@ -117,8 +178,8 @@ fn reach(arrange: usize) -> Option<Reach> {
     let reach = unsafe { read_reach(arrange) };
     match reach {
         Some(reach) => crate::log_info!(
-            "bounds: the layout keeps its bounds at +0x{:x}+0x{:x} and raises its event at +0x{:x}+0x{:x} with 0x{:x}: the menus will open by the mod's places",
-            reach.shift, reach.bounds, reach.shift, reach.event, reach.raise
+            "bounds: the layout keeps its bounds at +0x{:x}+0x{:x} and raises its event at +0x{:x}+0x{:x} with 0x{:x} (lock {:?}): the menus will open by the mod's places",
+            reach.shift, reach.bounds, reach.shift, reach.event, reach.raise, reach.lock
         ),
         None => crate::log_error!(
             "bounds: the layout's code isn't what was expected (override 0x{arrange:x}): menus and thumbnails open where the native layout put the buttons"
@@ -150,7 +211,8 @@ unsafe fn read_reach(arrange: usize) -> Option<Reach> {
     let (shift, implementation) = step_and_call(code, at)?;
     let (at, code) = function_code(implementation)?;
     let (bounds, event, quiet, raise) = bounds_and_event(code, at)?;
-    Some(Reach { shift, bounds, event, quiet, raise })
+    let lock = function_code(raise).and_then(|(_, code)| event_lock(code));
+    Some(Reach { shift, bounds, event, quiet, raise, lock })
 }
 
 /// Writes where the mod placed each item into the layout's bounds and has the
@@ -162,9 +224,41 @@ unsafe fn read_reach(arrange: usize) -> Option<Reach> {
 /// # Safety
 /// `this` must be the interface a `TaskbarCollapsibleLayout`'s arrange
 /// override was just called on, whose original is `arrange`.
-pub unsafe fn tell(this: *mut c_void, arrange: usize, items: i32, placed: &[(i32, Rect)]) {
+/// Empties the layout's event of its handlers for the native arrangement
+/// (see `Silenced`): the native layout raises it with its own places, which
+/// the mod raises it again over, and each raising is a call into explorer.exe.
+///
+/// # Safety
+/// As `tell`.
+pub unsafe fn silence(this: *mut c_void, arrange: usize) -> Option<Silenced> {
+    let reach = reach(arrange)?;
+    Some(silence_at(this as usize + reach.shift + reach.event, reach.lock?))
+}
+
+/// Raises the layout's event as the native layout does at the end of an
+/// arrangement, with the bounds as they are: when the mod's own placing
+/// didn't happen after a silenced one.
+///
+/// # Safety
+/// As `tell`.
+pub unsafe fn raise(this: *mut c_void, arrange: usize) {
+    if let Some(reach) = reach(arrange) {
+        raise_with(this as usize + reach.shift, &reach);
+    }
+}
+
+unsafe fn raise_with(object: usize, reach: &Reach) {
+    if *((object + reach.quiet) as *const u8) == 0 {
+        let raise: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(reach.raise);
+        raise((object + reach.event) as *mut c_void);
+    }
+}
+
+/// Whether the taskbar was told: false when the bounds aren't where they were
+/// read to be, and were left alone.
+pub unsafe fn tell(this: *mut c_void, arrange: usize, items: i32, placed: &[(i32, Rect)]) -> bool {
     let Some(reach) = reach(arrange) else {
-        return;
+        return false;
     };
     let object = this as usize + reach.shift;
     let vector = (object + reach.bounds) as *const *mut Rect;
@@ -174,13 +268,11 @@ pub unsafe fn tell(this: *mut c_void, arrange: usize, items: i32, placed: &[(i32
     // this isn't the vector it was read to be.
     if first.is_null() || last < first || length != usize::try_from(items).unwrap_or(usize::MAX) {
         crate::log_error!("bounds: the layout's bounds hold {length} items, not {items}: left alone");
-        return;
+        return false;
     }
     rewrite(std::slice::from_raw_parts_mut(first, length), placed);
-    if *((object + reach.quiet) as *const u8) == 0 {
-        let raise: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(reach.raise);
-        raise((object + reach.event) as *mut c_void);
-    }
+    raise_with(object, &reach);
+    true
 }
 
 #[cfg(test)]
@@ -231,6 +323,37 @@ mod tests {
         let bounds = bytes(BOUNDS);
         twice[0x10..][..bounds.len()].copy_from_slice(&bounds);
         assert_eq!(bounds_and_event(&twice, 0x18c8c8), None, "two vectors: which one?");
+    }
+
+    /// The start of `event<delegate<>>::operator()` (RVA 0x229a0).
+    const RAISE: &str = "48 8b c4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 83 ec 30 48 8b 05 80 d6 90 00 48 33 c4 48 89 44 24 28 4c 8b f1 33 db 48 89 5c 24 20 48 83 c1 08 e8 7a d4 2c 00 49 8b 06 33 f6 48 85 c0 74 0e 48 8b d8 48 89 44 24 20 f0 ff 00 48 8b f0 49 8d 4e 08 e8 89 d4 2c 00 48 85 f6 74";
+
+    #[test]
+    fn the_event_keeps_its_handlers_first_and_its_lock_eight_bytes_on() {
+        assert_eq!(event_lock(&bytes(RAISE)), Some(8));
+    }
+
+    #[test]
+    fn a_silenced_event_has_no_handlers_until_it_is_restored() {
+        // An event: its handler list, then its lock (an unlocked SRWLOCK is 0).
+        let mut event = [0x1234_5678usize, 0];
+        let at = event.as_mut_ptr() as usize;
+        let silenced = unsafe { silence_at(at, 8) };
+        assert_eq!(event, [0, 0], "no handlers, the lock let go");
+        unsafe { restore(silenced) };
+        assert_eq!(event, [0x1234_5678, 0], "the handlers back, the lock let go");
+    }
+
+    #[test]
+    fn an_event_raised_some_other_way_is_left_alone() {
+        let mut other = bytes(RAISE);
+        let read = other.windows(3).position(|w| w == [0x49, 0x8b, 0x06]).unwrap();
+        other[read + 2] = 0x46;
+        assert_eq!(event_lock(&other), None, "the handlers read from elsewhere");
+        let mut unlocked = bytes(RAISE);
+        let release = unlocked.windows(4).position(|w| w == [0x49, 0x8d, 0x4e, 0x08]).unwrap();
+        unlocked[release + 3] = 0x10;
+        assert_eq!(event_lock(&unlocked), None, "let go of another lock");
     }
 
     #[test]

@@ -433,13 +433,27 @@ unsafe extern "system" fn arrange_hook(
         return unknown(this);
     };
     let original: ArrangeOverrideFn = std::mem::transmute(function);
+    let began = std::time::Instant::now();
     let given = if flow {
         kept_or("making room", final_size, || crate::flow::room(context, repeater, final_size))
     } else {
         final_size
     };
+    let room = micros(began);
+    // The native layout raises its bounds event with its own places, which
+    // the mod raises it again over: for the native arrangement the event has
+    // no handlers, and that first call into explorer.exe isn't made.
+    let silenced = if flow { crate::bounds::silence(this, function) } else { None };
+    let native_began = std::time::Instant::now();
     let hr = original(this, context, given, result);
+    let native = micros(native_began);
+    let was_silenced = silenced.is_some();
+    if let Some(silenced) = silenced {
+        crate::bounds::restore(silenced);
+    }
+    let mut told = false;
     if hr.is_ok() && flow {
+        let ours_began = std::time::Instant::now();
         if !result.is_null() {
             *result = final_size;
         }
@@ -447,8 +461,30 @@ unsafe extern "system" fn arrange_hook(
         // thumbnails would open where the native layout had put them.
         logged("arranging", || {
             let (items, placed) = crate::flow::arrange(context, repeater, final_size);
-            crate::bounds::tell(this, function, items, &placed);
+            let tell_began = std::time::Instant::now();
+            told = crate::bounds::tell(this, function, items, &placed);
+            LAST_TELL_MICROS.store(micros(tell_began), Ordering::Relaxed);
         });
+        let ours = micros(ours_began);
+        let scan = crate::flow::LAST_SCAN_MICROS.load(Ordering::Relaxed);
+        let tell = LAST_TELL_MICROS.load(Ordering::Relaxed);
+        let timed = crate::lock(&TIMING).add(room, native, scan, tell, ours);
+        if let Some(timed) = timed {
+            crate::log_info!(
+                "timing: the last {TIMED} arrangements of the bar took on average {} us making room, {} us in the native layout and {} us placing the buttons, {} us of it reading the bar and {} us telling the taskbar where they went (slowest {} us)",
+                timed.room,
+                timed.native,
+                timed.ours,
+                timed.scan,
+                timed.tell,
+                timed.worst
+            );
+        }
+    }
+    // Whatever went wrong after a silenced arrangement, the taskbar still
+    // hears of it, with the native places.
+    if was_silenced && !told {
+        crate::bounds::raise(this, function);
     }
     ARRANGES.fetch_add(1, Ordering::Relaxed);
     let (n, level) = log_level(&ARRANGE_LOGS, 4);
@@ -559,9 +595,92 @@ unsafe fn log_arrange(context: *mut c_void, pass: &Pass, full: bool, repeater: K
     crate::log_info!("{text}");
 }
 
+/// How long the arrangements of the bar take, by part: the room it is told
+/// it has, the native layout, and the mod's own placing (with the bounds it
+/// tells the taskbar). Every `TIMED` of them, the averages and the slowest of
+/// the mod's own go in the log.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Timing {
+    count: u64,
+    room: u64,
+    native: u64,
+    scan: u64,
+    tell: u64,
+    ours: u64,
+    worst: u64,
+}
+
+/// What `Timing` says, in microseconds: averages of the room, the native
+/// layout and the mod's placing, and the slowest placing.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Timed {
+    pub room: u64,
+    pub native: u64,
+    pub scan: u64,
+    pub tell: u64,
+    pub ours: u64,
+    pub worst: u64,
+}
+
+const TIMED: u64 = 200;
+
+impl Timing {
+    /// One arrangement more, its parts in microseconds (`scan`, reading the
+    /// bar, and `tell`, telling the taskbar the bounds, are part of `ours`):
+    /// every `TIMED`, what they came to, and a fresh count.
+    pub(crate) fn add(&mut self, room: u64, native: u64, scan: u64, tell: u64, ours: u64) -> Option<Timed> {
+        self.count += 1;
+        self.room += room;
+        self.native += native;
+        self.scan += scan;
+        self.tell += tell;
+        self.ours += ours;
+        self.worst = self.worst.max(ours);
+        if self.count < TIMED {
+            return None;
+        }
+        let timed = Timed {
+            room: self.room / self.count,
+            native: self.native / self.count,
+            scan: self.scan / self.count,
+            tell: self.tell / self.count,
+            ours: self.ours / self.count,
+            worst: self.worst,
+        };
+        *self = Self::default();
+        Some(timed)
+    }
+}
+
+/// How long the last arrangement took telling the taskbar the bounds.
+static LAST_TELL_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bar's arrangements, timed (see `Timing`).
+static TIMING: Mutex<Timing> = Mutex::new(Timing { count: 0, room: 0, native: 0, scan: 0, tell: 0, ours: 0, worst: 0 });
+
+/// Microseconds since `from`.
+fn micros(from: std::time::Instant) -> u64 {
+    from.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arrangements_are_timed_by_the_two_hundred() {
+        let mut timing = Timing::default();
+        for n in 1..TIMED {
+            assert_eq!(timing.add(10, 2000, 50, 20, 100 + n % 2 * 100), None);
+        }
+        let timed = timing.add(10, 2000, 50, 20, 5000).expect("the two hundredth");
+        assert_eq!((timed.scan, timed.tell), (50, 20));
+        assert_eq!(timed.room, 10);
+        assert_eq!(timed.native, 2000);
+        assert_eq!(timed.ours, (99 * 100 + 100 * 200 + 5000) / 200, "the average");
+        assert_eq!(timed.worst, 5000);
+        assert_eq!(timing, Timing::default(), "counted from nothing again");
+    }
     use windows::Win32::Foundation::S_OK;
     use windows_core::HRESULT;
     use std::sync::atomic::AtomicUsize;
