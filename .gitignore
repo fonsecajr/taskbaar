@@ -1,0 +1,7 @@
+/target
+/tools/out/
+/tools/refs/
+/dist/
+/.zcode/
+/EXPORT/_diario/
+*.log

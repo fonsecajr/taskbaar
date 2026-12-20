@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/taskbaar-mod", "crates/taskbaar-ctl", "crates/taskbaar-testwin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+# Never "abort": the mod runs inside explorer.exe and a panic must not kill the shell.
+panic = "unwind"
+
+[profile.dev]
+# Same choice as release for the code that runs inside explorer.exe.
+panic = "unwind"

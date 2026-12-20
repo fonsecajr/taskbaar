@@ -1,0 +1,172 @@
+# Taskbaar
+
+Barra de tarefas rolável para o Windows 11, escrita em Rust. Não é outra barra:
+é a **sua** barra, completa (Iniciar, fixados, bandeja, relógio), que deixa de
+encolher botões e passa a rolar quando não cabe tudo.
+
+- **Nenhum botão encolhe** e nada vai para o «...»: todos ficam em tamanho cheio.
+- **A roda do mouse rola os botões**, sobre a barra inteira (botões, bandeja ou
+  relógio), 3 botões por passo.
+- **Programas em execução logo abaixo do Iniciar**; os só fixados vêm atrás.
+- **A visão fica onde você deixou.** Um programa que acaba de abrir é mostrado;
+  a janela ativa é trazida para a tela quando ela muda (se estiver fora).
+- Barra na vertical ou na horizontal: o mesmo código, o eixo trocado.
+
+## Instalar
+
+```
+cargo build --release
+target\release\taskbaar-ctl.exe install
+```
+
+O `install` copia o mod e os dois programas de controle para
+`%LOCALAPPDATA%\Taskbaar\app\<build>\` (uma pasta por build), registra o vigia
+silencioso `taskbaar-watch` na chave Run do usuário (valor `Taskbaar`) e o
+inicia. Dali em diante o vigia carrega o mod em todo `explorer.exe` que
+começa, inclusive a cada logon.
+
+Para **atualizar**: `cargo build --release` e `install` de novo. O build novo
+passa a valer no próximo reinício do `explorer.exe`.
+
+Para **desinstalar**: `taskbaar-ctl uninstall` — tira a chave Run, encerra o
+vigia, desativa o mod no `explorer.exe` que está rodando e remove as cópias
+(uma cópia ainda carregada só sai quando o `explorer.exe` reiniciar).
+
+## Configurar
+
+O jeito mais curto é o ícone do Taskbaar na área de notificação (dele cuida o
+vigia; se não estiver à vista, está na seta de ícones ocultos). O menu tem a
+velocidade da roda (lenta, média, rápida), «Abertos no topo» (desmarcado = não
+mover os programas abertos), «Seguir a janela ativa», «Inverter a roda» e
+«Abrir config.toml». Cada escolha muda só a linha dela no arquivo, comentários
+inclusos, e vale na hora. Escolher uma velocidade transforma em comentário os
+ajustes finos `buttons_per_notch` e `pace_ms`, que venceriam a velocidade.
+
+Tudo o mais fica no arquivo:
+
+`%APPDATA%\taskbaar\config.toml`. O mod relê o arquivo sozinho: mude um valor
+e ele vale na próxima rodada da roda, sem reiniciar nada. Linha que ele não
+entende é ignorada e anotada no log; o valor anterior continua valendo.
+
+| Chave | Padrão | O que faz |
+|---|---|---|
+| `[taskbar] running_first` | `true` | Programas em execução logo abaixo do Iniciar. `false` = não mover os abertos: tudo na ordem do Windows. |
+| `[taskbar] follow_active` | `true` | Levar o botão da janela ativa para a tela quando a janela ativa muda. |
+| `[scroll] speed` | `"media"` | Velocidade da roda: `"lenta"` (1 botão por passo, um passo a cada 150 ms no máximo), `"media"` (3 botões, 80 ms) ou `"rapida"` (6 botões, 40 ms). `buttons_per_notch` e `pace_ms` próprios vencem a velocidade. |
+| `[scroll] buttons_per_notch` | `3` | Quantos botões cada passo da roda pula (1 a 20). |
+| `[scroll] invert` | `false` | Roda para baixo vai em direção ao Iniciar. |
+| `[scroll] animation_ms` | `0` | Suavizar a mudança de lugar (0 a 2000). `0` = salto seco. |
+| `[scroll] pace_ms` | `80` | Intervalo mínimo entre dois passos da roda, em ms (0 a 1000). Segura mouses de rolagem suave (Logi Options+), que mandam um passo a cada ~15 ms. `0` = todo passo conta. |
+
+## Comandos
+
+```
+taskbaar-ctl install [--dll <path>]            carregar o mod a cada logon
+taskbaar-ctl uninstall                         desfazer o install
+taskbaar-ctl inject [--force] [--probe] [--dll <path>]   carregar no explorer.exe agora
+taskbaar-ctl eject                             desativar o mod
+taskbaar-ctl status                            o que o mod está fazendo
+taskbaar-ctl log [-n <lines>] [-f]             ver ou seguir o log
+taskbaar-ctl watch                             carregar em todo início do explorer, com a trava de queda
+taskbaar-ctl safe-mode on|off|status           o botão de emergência
+taskbaar-ctl selftest                          exercita o objeto COM do mod aqui mesmo
+```
+
+`inject`, `eject`, `status` e `log` também aceitam `--pid <pid>`, para carregar
+a sonda em outro programa que hospeda XAML (uma execução de teste, em que uma
+queda não custa nada).
+
+## Segurança
+
+- **Trava de queda:** se o `explorer.exe` sair até um minuto depois de uma
+  injeção três vezes em dez minutos, o vigia liga o *safe-mode* e para de
+  injetar até você rodar `taskbaar-ctl safe-mode off`.
+- **Safe-mode:** com a flag presente (`%LOCALAPPDATA%\Taskbaar\safe-mode`) o mod
+  carrega e fica inerte. É o botão de emergência.
+- **Um lançamento por processo:** uma segunda cópia do mod no mesmo
+  `explorer.exe` se recusa a inicializar (o diagnóstico XAML só pode ser lançado
+  uma vez por processo).
+- **Pânicos não derrubam o shell:** o perfil de release usa `panic = "unwind"`,
+  cada entrada vinda do Windows é cercada, e o que escapar é registrado e o mod
+  recua sozinho.
+- **Atualização do Windows:** o mod se ancora na árvore XAML da barra, não em
+  endereços. Se não achar o que espera, fica inerte e escreve no log.
+
+## Limitações conhecidas
+
+- **Sem setas de transbordo ainda.** Para saber se há botões fora da tela é
+  preciso rodar a roda.
+- **Com animação ligada**, um botão pode sumir por um instante na borda da tela
+  durante o movimento. Por isso o padrão é salto seco.
+- **Reordenar fixados arrastando** pode se confundir com a ordem «abertos
+  primeiro»: o Windows calcula a posição de soltar pela ordem dele.
+- **Com a tecla**, `Win+T` percorre também botões que estão fora da tela.
+- **A barra horizontal** usa o mesmo código, mas nunca foi testada numa barra
+  de verdade.
+- **Só um consumidor do Diagnóstico XAML por processo:** não rode junto com
+  Taskbar Styler ou TranslucentTB.
+- **Testado em uma máquina:** Windows 11 26H2 (build 26300, binários do shell
+  26100.10248), barra vertical à esquerda, em 125% e em 200% de escala.
+- `eject`/`uninstall` devolvem a barra nativa na próxima arrumação dela, ou no
+  próximo reinício do `explorer.exe`.
+
+## Como funciona, por dentro
+
+O mod é uma DLL (`taskbaar-mod`) carregada no `explorer.exe` pela API de
+Diagnóstico XAML — o mesmo caminho do UWPSpy e do Taskbar Styler:
+
+1. `InitializeXamlDiagnosticsEx` entrega ao mod as mudanças da árvore visual.
+2. Aí ele acha o repetidor da barra (`ItemsRepeater#TaskbarFrameRepeater`) e
+   intercepta o layout dele (`TaskbarCollapsibleLayout`, pela vtable).
+3. **A mentira do tamanho:** o layout nativo é medido e arrumado como se a barra
+   tivesse comprimento para todos os botões, e nunca colapsa nada. O que ele
+   pedir de volta é recortado para a barra de verdade.
+4. Depois da arrumação nativa, o mod dispõe os botões do jeito dele (abertos
+   primeiro) e os mostra por uma janela do tamanho do espaço entre o Iniciar e a
+   bandeja; os demais vão para um canto fora da tela.
+5. A roda de um mouse de verdade não passa pela fila de mensagens da thread da
+   barra: o XAML a recebe por outro caminho, e um `WH_GETMESSAGE` só vê roda
+   postada à mão. Por isso uma thread do mod mantém um gancho de mouse de nível
+   baixo (`WH_MOUSE_LL`), que vê toda roda e repassa à thread da barra (como a
+   mensagem `Taskbaar.Wheel`) as que estão sobre uma janela dela; nada é
+   engolido. O `WH_GETMESSAGE` continua recebendo a roda postada e as
+   mensagens do próprio mod (a janela de entrada do XAML não pode ser
+   subclasseada: `inputsite.dll` derruba o processo se for). A posição do mouse
+   é medida a partir da janela da barra, não da janela a que a mensagem foi
+   endereçada.
+6. O layout nativo guarda a posição de cada item (um `std::vector<Rect>` do
+   objeto dele) e, no fim da arrumação, avisa a barra, que repassa as posições
+   ao `explorer.exe`: é por elas que o menu do botão direito e as miniaturas
+   abrem. Como o mod mexe nos botões depois disso, ele regrava o vetor com os
+   lugares dele e repete o aviso. Onde ficam o vetor e o aviso é lido do
+   próprio código do layout (o override que o gancho substituiu e a
+   implementação que ele chama), só com sequências exatas de instruções; se
+   uma atualização do Windows mudar esse código, o mod deixa as posições como
+   estão (os menus voltam a abrir no lugar antigo) e diz isso no log.
+7. «Aberto» é lido do indicador de execução do próprio botão
+   (`RunningIndicator`); «janela ativa», do indicador mais comprido. A troca de
+   janela ativa chega por um `WinEvent` de primeiro plano.
+
+Um programa em execução é reconhecido pelo botão, não por lista de processos:
+funciona para qualquer app, inclusive os da Store.
+
+## Onde olhar quando algo não bate
+
+- `%LOCALAPPDATA%\Taskbaar\mod.log` — o log do mod (uma linha por arrumação da
+  barra; `taskbaar-ctl log -f` segue).
+- `%LOCALAPPDATA%\Taskbaar\watch.log` — o que o vigia fez.
+- `%LOCALAPPDATA%\Taskbaar\crash.log` — toda exceção de primeira chance no
+  `explorer.exe`, com módulo e deslocamento dos endereços de retorno.
+
+## Layout do repositório
+
+```
+crates/taskbaar-mod/      a DLL que roda dentro do explorer.exe
+crates/taskbaar-ctl/      taskbaar-ctl (console) e taskbaar-watch (silencioso)
+crates/taskbaar-testwin/  janelas de teste fora da tela, para a lista crescer
+tools/inspect-taskbar.ps1 diagnóstico só-leitura da barra (etapa 0)
+tools/refs/               fontes de referência (ItemsRepeater etc.)
+```
+
+Tudo em Rust. PowerShell e Python só aparecem como descartáveis de diagnóstico
+em `tools/out`.
