@@ -135,13 +135,19 @@ fn start_over_if_past(path: &std::path::Path, most: u64) {
     let _ = std::fs::rename(path, previous);
 }
 
+/// Whether an exception of `code` goes in `crash.log`: not with the log
+/// turned off, even when it was on as the host started and the file is open.
+fn watched(code: u32) -> bool {
+    crate::log::enabled() && !IGNORED.contains(&code) && code != STACK_OVERFLOW
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() || (*info).ExceptionRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let record = (*info).ExceptionRecord;
     let code = (*record).ExceptionCode.0 as u32;
-    if IGNORED.contains(&code) || code == STACK_OVERFLOW {
+    if !watched(code) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // A thread already in here is one that crashed in the handler itself:
@@ -508,6 +514,18 @@ mod tests {
         assert!(!ends_with_call(&[0xFF, 0x15, 0x00, 0x20]), "call [rip + disp32] is six bytes: four are something else");
         assert!(!ends_with_call(&[0x90; 8]), "nops");
     }
+    /// The log turned off while explorer.exe runs: `crash.log`, opened when
+    /// it started with the log on, says nothing more. On 20/12/2026 it went on
+    /// being written for the rest of the host's life.
+    #[test]
+    fn nothing_goes_in_the_crash_log_once_the_log_is_turned_off() {
+        const ACCESS_VIOLATION: u32 = 0xC000_0005;
+        crate::log::set_enabled(true);
+        assert!(watched(ACCESS_VIOLATION), "the log on: written");
+        crate::log::set_enabled(false);
+        assert!(!watched(ACCESS_VIOLATION), "the log off: not a word");
+    }
+
     #[test]
     fn a_crash_log_grown_past_its_limit_starts_over_and_keeps_the_last_one() {
         let dir = std::env::temp_dir().join(format!("taskbaar-crash-test-{}", std::process::id()));

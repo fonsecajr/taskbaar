@@ -251,6 +251,56 @@ pub unsafe trait ILayoutInformationStatics: IUnknown {
     pub unsafe fn GetLayoutSlot(&self, element: Raw, value: *mut Rect) -> HRESULT;
 }
 
+#[interface("A50A4BBD-8361-469C-90DA-E9A40C7474DF")]
+pub unsafe trait IPanel: IUnknown {
+    // IInspectable's own methods: every WinRT interface has them right after IUnknown.
+    pub unsafe fn GetIids(&self, count: *mut u32, iids: *mut Raw) -> HRESULT;
+    pub unsafe fn GetRuntimeClassName(&self, name: *mut Raw) -> HRESULT;
+    pub unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+
+    /// The panel's children: a `UIElementCollection`, handed over.
+    pub unsafe fn Children(&self, value: *mut Raw) -> HRESULT;
+    pub unsafe fn Background(&self, value: *mut Raw) -> HRESULT;
+    pub unsafe fn SetBackground(&self, value: Raw) -> HRESULT;
+    pub unsafe fn IsItemsHost(&self, value: *mut i32) -> HRESULT;
+    pub unsafe fn ChildrenTransitions(&self, value: *mut Raw) -> HRESULT;
+    pub unsafe fn SetChildrenTransitions(&self, value: Raw) -> HRESULT;
+}
+
+#[interface("D4D61391-39AC-4950-9166-3606C264418B")]
+pub unsafe trait IFontIcon: IUnknown {
+    // IInspectable's own methods: every WinRT interface has them right after IUnknown.
+    pub unsafe fn GetIids(&self, count: *mut u32, iids: *mut Raw) -> HRESULT;
+    pub unsafe fn GetRuntimeClassName(&self, name: *mut Raw) -> HRESULT;
+    pub unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+
+    /// The glyph, as an `HSTRING`.
+    pub unsafe fn Glyph(&self, value: *mut Raw) -> HRESULT;
+    pub unsafe fn SetGlyph(&self, value: Raw) -> HRESULT;
+    pub unsafe fn FontSize(&self, value: *mut f64) -> HRESULT;
+    pub unsafe fn SetFontSize(&self, value: f64) -> HRESULT;
+    pub unsafe fn FontFamily(&self, value: *mut Raw) -> HRESULT;
+    pub unsafe fn SetFontFamily(&self, value: Raw) -> HRESULT;
+    /// A `FontWeight`, which is a single `int32`.
+    pub unsafe fn FontWeight(&self, value: *mut i32) -> HRESULT;
+    pub unsafe fn SetFontWeight(&self, value: i32) -> HRESULT;
+    pub unsafe fn FontStyle(&self, value: *mut i32) -> HRESULT;
+    pub unsafe fn SetFontStyle(&self, value: i32) -> HRESULT;
+}
+
+#[interface("C975905C-3C36-4229-817B-178F64C0E113")]
+pub unsafe trait ITranslateTransform: IUnknown {
+    // IInspectable's own methods: every WinRT interface has them right after IUnknown.
+    pub unsafe fn GetIids(&self, count: *mut u32, iids: *mut Raw) -> HRESULT;
+    pub unsafe fn GetRuntimeClassName(&self, name: *mut Raw) -> HRESULT;
+    pub unsafe fn GetTrustLevel(&self, level: *mut i32) -> HRESULT;
+
+    pub unsafe fn X(&self, value: *mut f64) -> HRESULT;
+    pub unsafe fn SetX(&self, value: f64) -> HRESULT;
+    pub unsafe fn Y(&self, value: *mut f64) -> HRESULT;
+    pub unsafe fn SetY(&self, value: f64) -> HRESULT;
+}
+
 thread_local! {
     /// Activation factories of the static classes below, as kept addresses:
     /// one reference per thread, never released (see `kept`).
@@ -261,8 +311,9 @@ thread_local! {
 /// A factory that couldn't be obtained on a thread: not tried again.
 const FACTORY_FAILED: usize = usize::MAX;
 
-/// This thread's activation factory of a static class.
-fn factory<T: Interface>(cache: &Cell<usize>, class: &str) -> Option<&'static T> {
+/// This thread's activation factory of a static class (or of a class of the
+/// mod's own elements, see `arrows`).
+pub(crate) fn factory<T: Interface>(cache: &Cell<usize>, class: &str) -> Option<&'static T> {
     if cache.get() == 0 {
         match unsafe { RoGetActivationFactory::<T>(&HSTRING::from(class)) } {
             Ok(factory) => cache.set(KeptRef::keep(factory).address()),

@@ -5,26 +5,16 @@
 //! not be where it is loaded from: a loaded DLL is a locked file, and the next
 //! build would fail writing it. So `install` copies the mod and the two
 //! programs of the ctl to `%LOCALAPPDATA%\Taskbaar\app\<build>\`, a folder per
-//! build (named by what is in the DLL), has Windows start the silent watcher
-//! at sign-in, and starts it now. `uninstall` undoes all of it.
+//! build (named by what is in the DLL), has this build's silent watcher be
+//! the one Windows starts at sign-in (`autostart`: the start-with-Windows
+//! option follows the build), and starts it now. `uninstall` undoes all of it.
 
 use std::path::{Path, PathBuf};
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
-};
-
-use crate::{inject, safe, watch};
-
-/// Where Windows starts the programs of the user at sign-in.
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-/// What it starts there: the silent watcher.
-const RUN_VALUE: &str = "Taskbaar";
+use crate::{autostart, inject, safe, watch};
 
 /// The silent watcher program, next to this one.
-const WATCHER: &str = "taskbaar-watch.exe";
+pub(crate) const WATCHER: &str = "taskbaar-watch.exe";
 
 /// How long to wait for the watcher to be gone once told to end.
 const GONE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -52,7 +42,7 @@ pub fn install(dll: &Path) -> Result<String, String> {
         hash = fingerprint(hash, &bytes);
         contents.push(bytes);
     }
-    let folder = safe::dir().join("app").join(format!("{hash:016x}"));
+    let folder = app().join(format!("{hash:016x}"));
     std::fs::create_dir_all(&folder).map_err(|err| format!("{} can't be made: {err}", folder.display()))?;
     let mut copied = Vec::new();
     for ((from, name), bytes) in files.iter().zip(&contents) {
@@ -62,8 +52,9 @@ pub fn install(dll: &Path) -> Result<String, String> {
     }
     let installed_watcher = folder.join(WATCHER);
 
-    // Windows starts the watcher at sign-in.
-    set_run(&installed_watcher)?;
+    // What Windows starts at sign-in follows this build, as far as the
+    // start-with-Windows option lets it.
+    let followed = autostart::follow(&autostart::command(&installed_watcher))?;
     // A watcher already running follows another build's DLL: it starts over.
     watch::stop();
     let started = watch::start(&installed_watcher);
@@ -71,7 +62,7 @@ pub fn install(dll: &Path) -> Result<String, String> {
     let left = sweep(Some(&folder));
 
     Ok(format!(
-        "installed in {}\n  {}\n  Windows starts the watcher at sign-in (\"{RUN_VALUE}\" in the Run key); the watcher is {}.{}",
+        "installed in {}\n  {}\n  {followed}; the watcher is {}.{}",
         folder.display(),
         if copied.is_empty() {
             "the files were already there".to_string()
@@ -87,7 +78,7 @@ pub fn install(dll: &Path) -> Result<String, String> {
 /// the mod is deactivated in the running explorer.exe, and the copies are
 /// removed. Says what it did.
 pub fn uninstall() -> Result<String, String> {
-    let run = deleted_run()?;
+    let run = autostart::forget()?;
     let watching = watch::stop();
     let ended = watch::gone(GONE);
     // The mod as it is loaded: told to stop, from whichever build's folder it
@@ -117,9 +108,15 @@ fn builds() -> Vec<PathBuf> {
     folders().into_iter().map(|folder| folder.join("taskbaar_mod.dll")).filter(|dll| dll.exists()).collect()
 }
 
+/// Where the builds are installed: `%LOCALAPPDATA%\Taskbaar\app`, a folder
+/// for each.
+pub(crate) fn app() -> PathBuf {
+    safe::dir().join("app")
+}
+
 /// The build folders there are.
 fn folders() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(safe::dir().join("app")) else {
+    let Ok(entries) = std::fs::read_dir(app()) else {
         return Vec::new();
     };
     entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).filter(|path| path.is_dir()).collect()
@@ -136,7 +133,7 @@ pub fn sweep(keep: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -158,53 +155,6 @@ fn write_unless_there(from: &Path, to: &Path, bytes: &[u8]) -> Result<bool, Stri
 /// another's. One file after the other hashes as their concatenation.
 fn fingerprint(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3))
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
-}
-
-/// Has Windows start `watcher` at sign-in, in this user's Run key.
-fn set_run(watcher: &Path) -> Result<(), String> {
-    let key = open_run()?;
-    let command = bytes(&format!("\"{}\" watch", watcher.display()));
-    let written = unsafe {
-        let result = RegSetValueExW(key, PCWSTR(wide(RUN_VALUE).as_ptr()), Some(0), REG_SZ, Some(&command));
-        let _ = RegCloseKey(key);
-        result
-    };
-    written.ok().map_err(|err| format!("can't write the Run value {RUN_VALUE}: {err:?}"))
-}
-
-/// Removes the Run value: what became of it.
-fn deleted_run() -> Result<String, String> {
-    let key = open_run()?;
-    let deleted = unsafe {
-        let result = RegDeleteValueW(key, PCWSTR(wide(RUN_VALUE).as_ptr()));
-        let _ = RegCloseKey(key);
-        result
-    };
-    match deleted {
-        ERROR_FILE_NOT_FOUND => Ok(format!("Windows wasn't starting the watcher (no {RUN_VALUE} in the Run key)")),
-        _ => deleted
-            .ok()
-            .map(|_| format!("Windows no longer starts the watcher at sign-in ({RUN_VALUE} removed from the Run key)"))
-            .map_err(|err| format!("can't remove the Run value {RUN_VALUE}: {err:?}")),
-    }
-}
-
-fn open_run() -> Result<HKEY, String> {
-    let mut key = HKEY::default();
-    let subkey = wide(RUN_KEY);
-    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_SET_VALUE, &mut key) }
-        .ok()
-        .map_err(|err| format!("can't open the Run key of this user: {err:?}"))?;
-    Ok(key)
-}
-
-/// A string as the registry keeps one: UTF-16, ended by a zero, as bytes.
-fn bytes(text: &str) -> Vec<u8> {
-    wide(text).iter().flat_map(|unit| unit.to_le_bytes()).collect()
 }
 
 fn leftovers(left: &[PathBuf]) -> String {
@@ -232,10 +182,5 @@ mod tests {
         assert_eq!(fingerprint(BASIS, b"same"), fingerprint(BASIS, b"same"));
         // One file after the other is the same as all at once: how `install` names its folder.
         assert_eq!(fingerprint(fingerprint(BASIS, b"one"), b"two"), fingerprint(BASIS, b"onetwo"));
-    }
-
-    #[test]
-    fn a_wide_string_ends_in_a_zero() {
-        assert_eq!(wide("ab"), vec![0x61, 0x62, 0]);
     }
 }

@@ -2,9 +2,10 @@
 //!
 //! A click on the icon opens a menu of what the user most often changes:
 //! the speed of the wheel, the running programs first, following the active
-//! window, the wheel inverted, and the settings file itself. A choice is
-//! written to `config.toml` (see `settings`), which the mod rereads on its
-//! own: nothing restarts.
+//! window, the wheel inverted, the settings file itself, and whether Taskbaar
+//! starts with Windows. A choice among the first ones is written to
+//! `config.toml` (see `settings`), which the mod rereads on its own: nothing
+//! restarts. Starting with Windows is Windows' own to keep (see `autostart`).
 //!
 //! The icon lives on a thread of its own, with a hidden window for its
 //! messages. When explorer.exe starts over, the notification area is new and
@@ -31,7 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WNDCLASSW,
 };
 
-use crate::settings::{self, Choice, SPEEDS};
+use crate::{
+    autostart,
+    settings::{self, Choice, SPEEDS},
+};
 
 /// The message the icon sends its window.
 const CALLBACK: u32 = WM_APP + 1;
@@ -41,6 +45,7 @@ const SPEED: usize = 100;
 const RUNNING_FIRST: usize = 110;
 const FOLLOW_ACTIVE: usize = 111;
 const INVERT: usize = 112;
+const START_WITH_WINDOWS: usize = 113;
 const OPEN: usize = 120;
 
 /// What the menu says of each speed.
@@ -215,6 +220,8 @@ unsafe fn show_menu(window: HWND) {
     item(menu, FOLLOW_ACTIVE, w!("Follow the active window"), shown.follow_active);
     item(menu, INVERT, w!("Invert the wheel"), shown.invert);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    item(menu, START_WITH_WINDOWS, w!("Start with Windows"), autostart::on());
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     item(menu, OPEN, w!("Open config.toml"), false);
 
     let mut point = POINT::default();
@@ -233,6 +240,7 @@ fn choose(id: usize) {
         RUNNING_FIRST => Choice::RunningFirst,
         FOLLOW_ACTIVE => Choice::FollowActive,
         INVERT => Choice::Invert,
+        START_WITH_WINDOWS => return start_with_windows(),
         OPEN => return open(),
         _ => return,
     };
@@ -245,6 +253,24 @@ fn choose(id: usize) {
         Ok(()) => crate::watch::say(&format!("tray: {choice:?} written to {}", path.display())),
         Err(err) => crate::watch::say(&format!("tray: {} can't be written: {err}", path.display())),
     }
+}
+
+/// Turns the start-with-Windows option the other way round. The menu shows
+/// the option as it is the next time it opens, so what became of it is only
+/// noted.
+fn start_with_windows() {
+    let told = if autostart::on() {
+        autostart::turn_off()
+    } else {
+        autostart::installed()
+            .ok_or_else(|| String::from("this program isn't an installed copy of any build; run `taskbaar-ctl install`"))
+            .and_then(|watcher| autostart::turn_on(&autostart::command(&watcher)))
+    };
+    let told = match told {
+        Ok(told) => told,
+        Err(err) => format!("start with Windows: not changed ({err})"),
+    };
+    crate::watch::say(&format!("tray: {told}"));
 }
 
 /// Opens the settings file in Notepad: a `.toml` may have nothing else to open it.

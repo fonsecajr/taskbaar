@@ -220,8 +220,21 @@ pub fn on_element_added(report: &Report, inspectable: &IInspectable, type_name: 
         if let Some(key) = verdict {
             settle(element, key);
         }
+        if asked_again(verdict, flow) {
+            // On the repeater's own XAML thread, as this whole walk is.
+            unsafe { crate::input::arrange_again(element) };
+        }
     }
     held
+}
+
+/// Whether a repeater whose layout was just looked at is asked to arrange
+/// again at once: only one whose layout was hooked for real (`flow`), so that
+/// the buttons are the mod's from that moment. The taskbar lays its buttons
+/// out only when something changes, and on 20/12/2026 a bar loaded with
+/// `inject` stayed as Windows had it until a window opened half a minute later.
+fn asked_again(verdict: Option<usize>, flow: bool) -> bool {
+    verdict.is_some_and(|key| key != 0) && flow
 }
 
 /// Records the verdict on a repeater's layout. `0` means "left alone".
@@ -270,5 +283,21 @@ pub fn on_element_removed(handle: InstanceHandle, thread_id: u32) {
     }
     if target {
         clear_flag(FLAG_REPEATER);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked_again;
+
+    /// A repeater whose layout was hooked for real arranges again at once, so
+    /// that the buttons are the mod's from that moment; one whose layout was
+    /// left alone, or hooked only to be watched, is not.
+    #[test]
+    fn a_repeater_just_hooked_for_real_is_asked_to_arrange_again_at_once() {
+        assert!(asked_again(Some(0x16cb2340), true), "hooked for real");
+        assert!(!asked_again(Some(0), true), "its layout left alone: nothing of the mod's to lay out");
+        assert!(!asked_again(Some(0x16cb2340), false), "hooked only to be watched, in a dry run: the buttons stay Windows'");
+        assert!(!asked_again(None, true), "not looked into yet: it comes round again on its own");
     }
 }

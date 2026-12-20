@@ -2,7 +2,7 @@
 //!
 //! Two programs come of this library: `taskbaar-ctl`, the console one, and
 //! `taskbaar-watch`, the silent one that Windows starts at sign-in (see
-//! `install`).
+//! `install`, and `autostart` for the option of it).
 //!
 //! ```text
 //! taskbaar-ctl inject [--force] [--probe] [--dll <path>]   load the mod into explorer.exe
@@ -11,6 +11,7 @@
 //! taskbaar-ctl log [-n <lines>] [-f]             show or follow the mod's log
 //! taskbaar-ctl watch                             inject on every explorer start, with the crash guard
 //! taskbaar-ctl install [--dll <path>]            have Windows load the mod at every sign-in
+//! taskbaar-ctl autostart on|off|status           whether Taskbaar comes up at sign-in
 //! taskbaar-ctl uninstall                         stop that, deactivate the mod, remove the copies
 //! taskbaar-ctl safe-mode on|off|status           the kill switch
 //! taskbaar-ctl selftest                          exercise the DLL's COM object here
@@ -22,6 +23,7 @@
 
 #![allow(non_snake_case)]
 
+pub mod autostart;
 pub mod glyph;
 pub mod inject;
 pub mod install;

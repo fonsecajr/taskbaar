@@ -24,6 +24,7 @@
 
 #![allow(non_snake_case)]
 
+mod arrows;
 mod bounds;
 mod compdiag;
 mod config;
@@ -358,6 +359,9 @@ fn stop() -> HRESULT {
 /// Hooks out, vtables back, no more tree changes: from here the mod is inert
 /// until the host restarts. May run on any thread.
 fn deactivate() {
+    // While the hook is still there to tell their threads: the taskbar would
+    // keep the arrows as they last were.
+    input::withdraw_arrows();
     input::remove_hook();
     layout::restore_all();
     watcher::shutdown();

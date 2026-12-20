@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, GetMessageW, GetWindowThreadProcessId, HHOOK, MSG,
     MSLLHOOKSTRUCT, PostThreadMessageW, RegisterWindowMessageW, SetWindowsHookExW,
     UnhookWindowsHookEx, WindowFromPoint, EVENT_SYSTEM_FOREGROUND, WH_GETMESSAGE, WH_MOUSE_LL,
-    WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    WINEVENT_OUTOFCONTEXT, WM_LBUTTONUP, WM_QUIT,
 };
 use windows_core::Interface;
 
@@ -51,6 +51,13 @@ static TASKBAR_THREAD: AtomicU32 = AtomicU32::new(0);
 static LL_THREAD: AtomicU32 = AtomicU32::new(0);
 /// The message a forwarded wheel comes as (`RegisterWindowMessageW`), or 0.
 static FORWARD_MESSAGE: AtomicU32 = AtomicU32::new(0);
+/// The message that has the arrows of a thread's bars taken down
+/// (`Taskbaar.Withdraw`), or 0.
+static WITHDRAW_MESSAGE: AtomicU32 = AtomicU32::new(0);
+
+/// In a forwarded message's wParam, where a wheel message keeps its keys:
+/// this bit says it is a click, not a wheel.
+const CLICK: usize = 1 << 1;
 /// The times of the last wheels forwarded, so that one also met in the queue
 /// is not counted twice.
 static FORWARDED: Recent = Recent::new();
@@ -166,6 +173,9 @@ pub fn ensure_hook(thread_id: u32) {
     HOOK.store(hook.0 as isize, Ordering::SeqCst);
     set_flag(FLAG_WHEEL_HOOKED);
     crate::log_info!("input: message hook installed on taskbar thread {thread_id}");
+    if WITHDRAW_MESSAGE.load(Ordering::SeqCst) == 0 {
+        WITHDRAW_MESSAGE.store(unsafe { RegisterWindowMessageW(w!("Taskbaar.Withdraw")) }, Ordering::SeqCst);
+    }
     watch_foreground(thread_id);
     start_low_level(thread_id);
 }
@@ -173,12 +183,13 @@ pub fn ensure_hook(thread_id: u32) {
 /// The wheel of a real mouse never passes the taskbar thread's queue: XAML
 /// takes it by another road, so the message hook doesn't see it (only a
 /// posted wheel does). A low-level mouse hook sees every wheel on the
-/// desktop. It lives on a thread of its own, so that a busy taskbar never
-/// stalls the mouse, and it only forwards: a wheel over a window of the
-/// taskbar's thread goes to that thread as `Taskbaar.Wheel`, where the
-/// message hook treats it as any wheel (`flow::wheel` decides whether it is
-/// over the bar's buttons). Nothing is swallowed: the wheel still reaches
-/// whatever it reached before.
+/// desktop, and every click. It lives on a thread of its own, so that a busy
+/// taskbar never stalls the mouse, and it only forwards: a wheel or a click
+/// over a window of the taskbar's thread goes to that thread as
+/// `Taskbaar.Wheel`, where the message hook treats it as the taskbar's
+/// (`flow::wheel` decides whether the wheel is over the bar's buttons,
+/// `flow::click` whether the click is on one of its arrows). Nothing is
+/// swallowed: the wheel still reaches whatever it reached before.
 fn start_low_level(taskbar_thread: u32) {
     if LL_THREAD.load(Ordering::SeqCst) != 0 {
         return;
@@ -222,16 +233,17 @@ fn low_level_thread() {
 
 const WM_MOUSEWHEEL_LL: usize = WM_MOUSEWHEEL as usize;
 const WM_MOUSEHWHEEL_LL: usize = WM_MOUSEHWHEEL as usize;
+const WM_LBUTTONUP_LL: usize = WM_LBUTTONUP as usize;
 
 unsafe extern "system" fn low_level_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && matches!(wparam.0, WM_MOUSEWHEEL_LL | WM_MOUSEHWHEEL_LL) {
+    if code >= 0 && matches!(wparam.0, WM_MOUSEWHEEL_LL | WM_MOUSEHWHEEL_LL | WM_LBUTTONUP_LL) {
         let _ = std::panic::catch_unwind(|| forward(wparam.0 as u32, &*(lparam.0 as *const MSLLHOOKSTRUCT)));
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-/// Sends a wheel over one of the taskbar thread's windows to that thread.
-/// Kept short: every mouse event on the desktop waits for this hook.
+/// Sends a wheel, or a click, over one of the taskbar thread's windows to that
+/// thread. Kept short: every mouse event on the desktop waits for this hook.
 unsafe fn forward(kind: u32, info: &MSLLHOOKSTRUCT) {
     let taskbar = TASKBAR_THREAD.load(Ordering::Relaxed);
     let message = FORWARD_MESSAGE.load(Ordering::Relaxed);
@@ -242,12 +254,16 @@ unsafe fn forward(kind: u32, info: &MSLLHOOKSTRUCT) {
     if under.is_invalid() || GetWindowThreadProcessId(under, None) != taskbar {
         return;
     }
-    let delta = ((info.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32;
+    // A click rides as a wheel of no delta, with a bit of its own.
+    let click = kind == WM_LBUTTONUP;
+    let delta = if click { 0 } else { ((info.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32 };
     let tilt = kind == WM_MOUSEHWHEEL;
-    // The tilt rides in wParam's low word, where a wheel message keeps its keys.
+    // The tilt and the click ride in wParam's low word, where a wheel message keeps its keys.
     let (wparam, lparam) = pack(delta, info.pt);
-    let wparam = WPARAM(wparam.0 | usize::from(tilt));
-    FORWARDED.push(info.time);
+    let wparam = WPARAM(wparam.0 | usize::from(tilt) | if click { CLICK } else { 0 });
+    if !click {
+        FORWARDED.push(info.time);
+    }
     let _ = PostThreadMessageW(taskbar, message, wparam, lparam);
 }
 
@@ -301,11 +317,16 @@ unsafe extern "system" fn message_hook(code: i32, wparam: WPARAM, lparam: LPARAM
     if code >= 0 {
         let message = &mut *(lparam.0 as *mut MSG);
         let forwarded = FORWARD_MESSAGE.load(Ordering::Relaxed);
+        let withdraw = WITHDRAW_MESSAGE.load(Ordering::Relaxed);
         if forwarded != 0 && message.message == forwarded && message.hwnd.is_invalid() {
-            // A wheel from the low-level hook: scrolled, then made into no message.
+            // A wheel or a click from the low-level hook: seen to, then made into no message.
             let (wparam, lparam) = (message.wParam, message.lParam);
             message.message = WM_NULL;
             let _ = std::panic::catch_unwind(|| scroll_forwarded(wparam, lparam));
+        } else if withdraw != 0 && message.message == withdraw && message.hwnd.is_invalid() {
+            // The mod is stopping: the bars of this thread take their arrows down.
+            message.message = WM_NULL;
+            let _ = std::panic::catch_unwind(|| crate::flow::withdraw(GetCurrentThreadId()));
         } else if matches!(message.message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_POINTERWHEEL) {
             if FORWARDED.contains(message.time) {
                 // Already forwarded by the low-level hook.
@@ -333,8 +354,39 @@ unsafe fn answer(message: &mut MSG) {
         return;
     }
     message.message = WM_NULL;
-    for repeater in crate::flow::tick(GetCurrentThreadId()) {
+    let thread = GetCurrentThreadId();
+    // The arrows first: an arrangement draws what they are.
+    for repeater in crate::flow::attend(thread) {
         arrange_again(repeater);
+    }
+    for repeater in crate::flow::tick(thread) {
+        arrange_again(repeater);
+    }
+}
+
+/// Has the arrows of every bar taken down before the hook that tells their
+/// threads to goes: the taskbar would keep them as they last were. Each XAML
+/// thread with some up is told, and waited for up to a second.
+pub fn withdraw_arrows() {
+    let (own, threads) = who_withdraws(crate::flow::threads_with_arrows(), unsafe { GetCurrentThreadId() });
+    if own {
+        crate::flow::withdraw(unsafe { GetCurrentThreadId() });
+    }
+    if threads.is_empty() {
+        return;
+    }
+    let message = WITHDRAW_MESSAGE.load(Ordering::SeqCst);
+    if message == 0 {
+        return;
+    }
+    for thread in threads {
+        unsafe {
+            let _ = PostThreadMessageW(thread, message, WPARAM(0), LPARAM(0));
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while crate::flow::arrows_up() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -363,10 +415,19 @@ unsafe fn scroll(message: &MSG) {
     turn(delta, message.pt, message.message == WM_MOUSEHWHEEL);
 }
 
-/// A wheel forwarded by the low-level hook (see `forward`).
+/// A wheel, or a click, forwarded by the low-level hook (see `forward`).
 unsafe fn scroll_forwarded(wparam: WPARAM, lparam: LPARAM) {
     let (delta, point) = unpack(wparam, lparam);
     let tilt = wparam.0 & 1 != 0;
+    if wparam.0 & CLICK != 0 {
+        // A click on one of the bar's arrows goes straight to the end of the
+        // list it points at; anywhere else it is the taskbar's own, and
+        // nothing of the mod's.
+        if let Some(repeater) = crate::flow::click(GetCurrentThreadId(), point) {
+            arrange_again(repeater);
+        }
+        return;
+    }
     let count = LOGS.fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 40 || count.is_multiple_of(50) {
         crate::log_info!("wheel #{count}: forwarded {} delta={delta} at ({},{})", if tilt { "tilt" } else { "wheel" }, point.x, point.y);
@@ -391,7 +452,7 @@ unsafe fn turn(delta: i32, point: POINT, tilt: bool) {
 /// Has the repeater arranged again, on the thread it lives on. Only the
 /// places of the buttons change from one arrangement of the mod's to the
 /// next: no button needs measuring again.
-unsafe fn arrange_again(repeater: KeptRef) {
+pub unsafe fn arrange_again(repeater: KeptRef) {
     // The repeater is kept as what it is to the tree, a dependency object;
     // arranging it again is a UI element's doing, so it is asked for one.
     if let Some(ui) = repeater.get::<IDependencyObject>().and_then(|element| element.cast::<IUIElement>().ok()) {
@@ -399,10 +460,27 @@ unsafe fn arrange_again(repeater: KeptRef) {
     }
 }
 
+/// Which of `threads` take their arrows down here, on thread `here`, and
+/// which are told to.
+fn who_withdraws(threads: Vec<u32>, here: u32) -> (bool, Vec<u32>) {
+    let own = threads.contains(&here);
+    (own, threads.into_iter().filter(|thread| *thread != here).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::Foundation::POINT;
+
+    /// The mod stopping on a bar's own thread: told by a message, that thread
+    /// would be waited for while it waits, and the arrows left on the bar.
+    /// It takes its own down there and then; the others are told.
+    #[test]
+    fn a_bar_s_own_thread_takes_its_arrows_down_itself() {
+        assert_eq!(who_withdraws(vec![7, 9], 7), (true, vec![9]));
+        assert_eq!(who_withdraws(vec![7, 9], 3), (false, vec![7, 9]), "another thread tells them all");
+        assert_eq!(who_withdraws(vec![7], 7), (true, vec![]), "only its own: nothing to wait for");
+    }
 
     #[test]
     fn a_forwarded_wheel_keeps_its_delta_and_its_point() {

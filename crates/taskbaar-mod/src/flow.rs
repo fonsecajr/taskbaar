@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{BOOL, Interface, IInspectable};
 
+use crate::arrows::{self, End, Look, ARROWS, ENDS};
 use crate::config::{self, Config};
 use crate::kept::{borrowed, KeptRef};
 use crate::taskbar::{BUTTON_TYPE, OVERFLOW_TYPE, START_TYPE, TRAY_TYPE};
@@ -101,7 +102,7 @@ const BAR_CLASSES: [&str; 2] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
 /// Which way the bar runs: the Start button at the top, or at the left.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Axis {
+pub(crate) enum Axis {
     Vertical,
     Horizontal,
 }
@@ -173,6 +174,14 @@ impl Axis {
         }
     }
 
+    /// `slot` moved `by` along the bar.
+    fn shifted(self, slot: Rect, by: f64) -> Rect {
+        match self {
+            Self::Vertical => Rect { Y: slot.Y + by as f32, ..slot },
+            Self::Horizontal => Rect { X: slot.X + by as f32, ..slot },
+        }
+    }
+
     fn parked(desired: Size) -> Rect {
         // XAML's numbers are single precision: far enough to stay exact.
         Rect {
@@ -196,7 +205,7 @@ pub struct Window {
 }
 
 impl Window {
-    fn new(start: f64, end: f64, pitch: f64) -> Option<Self> {
+    pub(crate) fn new(start: f64, end: f64, pitch: f64) -> Option<Self> {
         (pitch > 0.0 && end > start).then_some(Self { start, end, pitch })
     }
 
@@ -240,6 +249,32 @@ impl Window {
     }
 }
 
+/// Where the window of the buttons begins, and how far what comes before
+/// them (the Start button, the search box, Task View) is moved along the
+/// bar. The native arrangement left that part from `first` (its Start end) to
+/// `edge` (where the buttons begin); the buttons may run on to `end`. A bar
+/// that lines its buttons up from its Start end (a vertical one, a horizontal
+/// one set to the left) has `first` at 0, and nothing moves. One that centers
+/// them moves the whole toward its Start end as the list grows, as far as
+/// that end: so does the mod when the buttons wouldn't all fit where Windows
+/// left them. (André, 20/12/2026: "Todo o esquema da barra rolável, com as
+/// setas deve estar disponível com ela na horizontal também.")
+pub(crate) fn begins(edge: f64, first: f64, end: f64, pitch: f64, buttons: i32) -> (f64, f64) {
+    // How many buttons fit where Windows left the list.
+    let as_left = Window::new(edge, end.max(edge), pitch).map_or(0, |window| window.capacity());
+    let shift = if first > 0.5 && buttons > as_left { -first } else { 0.0 };
+    (edge.max(0.0) + shift, shift)
+}
+
+/// Whether an element the native arrangement left in `slot` is part of what
+/// comes before the buttons: on the bar, not before where the Start button
+/// begins (`first`), and over by where the list begins (`list_at`). Anything
+/// else of the bar is no part of it: its background runs over the whole of it.
+fn comes_before(slot: Rect, axis: Axis, first: f64, list_at: f64) -> bool {
+    let at = axis.at(slot);
+    at > PARKED / 2.0 && at >= first - 0.5 && at + axis.length(slot) <= list_at + 0.5
+}
+
 /// What a button's running indicator looks like.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Indicator {
@@ -275,6 +310,8 @@ struct Button {
     element: IDependencyObject,
     /// What it asked for when it was last measured.
     desired: Size,
+    /// Where the native arrangement put it along the bar.
+    at: f64,
 }
 
 impl Button {
@@ -418,6 +455,9 @@ struct Bar {
     across: f64,
     /// How long the tray is along the bar.
     tray: f64,
+    /// How long what comes before the buttons is, from the bar's Start end:
+    /// the Start button, and on a horizontal bar the search box and Task View.
+    before: f64,
     /// How many buttons the list has.
     buttons: i32,
     /// How far the window is from the first button: where it is going, and
@@ -441,6 +481,8 @@ struct Bar {
     indicators: Vec<Shown>,
     logged: u32,
     indicators_logged: u32,
+    /// The arrows at the ends of the list (see `arrows`).
+    arrows: arrows::State,
 }
 
 impl Bar {
@@ -665,16 +707,17 @@ pub unsafe fn room(context: *mut c_void, repeater: KeptRef, size: Size) -> Size 
     if layout_context.ItemCount(&mut items).is_err() || items <= 0 {
         return size;
     }
-    let (start, pitch, tray) = crate::lock(&BARS)
+    let (before, pitch, tray) = crate::lock(&BARS)
         .iter()
         .find(|bar| bar.repeater == repeater)
         .map_or((START_GUESS, PITCH_GUESS, TRAY_GUESS), |bar| {
-            (bar.window.start, bar.window.pitch, bar.tray)
+            (bar.before, bar.window.pitch, bar.tray)
         });
     // One button to spare: the Start button and the tray may ask for a little
     // more than they did last time. No more than that: given room to spare,
-    // a button asks for more than its share.
-    let needed = start + items as f64 * pitch + tray + pitch;
+    // a button asks for more than its share. What comes before the buttons is
+    // counted from the bar's Start end, not from where Windows centered it.
+    let needed = before + items as f64 * pitch + tray + pitch;
     axis.stretch(size, axis.along(size).max(needed))
 }
 
@@ -713,12 +756,13 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
     // The first arrangement of a bar is the one to look into.
     let first = crate::lock(&BARS).iter().all(|bar| bar.repeater != repeater);
 
-    // What the native arrangement made of the bar: where the buttons may
-    // begin, how long the tray is, and the buttons, each with its running
+    // What the native arrangement made of the bar: what comes before the
+    // buttons, how long the tray is, and the buttons, each with its running
     // indicator. A button handed back for reuse is in the tree and in no
     // item: it stays where the native layout put it, off the bar.
-    let mut start = None;
-    let mut tray: Option<(IDependencyObject, f64)> = None;
+    let mut leading: Vec<(IDependencyObject, Rect)> = Vec::new();
+    let mut starts: Vec<f64> = Vec::new();
+    let mut tray: Option<(IDependencyObject, Rect, f64)> = None;
     let mut buttons: Vec<Button> = Vec::new();
     let mut overflow: Option<(IDependencyObject, Size)> = None;
     let mut recycled = 0;
@@ -750,12 +794,34 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
             ));
         }
         match class.as_str() {
-            START_TYPE => start = Some(axis.at(slot) + axis.length(slot)),
-            TRAY_TYPE => tray = Some((child, axis.length(slot).max(axis.along(desired)))),
+            START_TYPE => {
+                starts.push(axis.at(slot));
+                leading.push((child, slot));
+            }
+            TRAY_TYPE => {
+                // The tray is the one of its kind furthest along the bar: on
+                // a horizontal bar the search box is of the same class, and
+                // comes before the buttons.
+                let len = axis.length(slot).max(axis.along(desired));
+                match tray.take() {
+                    Some((earlier, earlier_slot, earlier_len)) if axis.at(earlier_slot) > axis.at(slot) => {
+                        leading.push((child, slot));
+                        tray = Some((earlier, earlier_slot, earlier_len));
+                    }
+                    Some((earlier, earlier_slot, _)) => {
+                        leading.push((earlier, earlier_slot));
+                        tray = Some((child, slot, len));
+                    }
+                    None => tray = Some((child, slot, len)),
+                }
+            }
             OVERFLOW_TYPE => overflow = Some((child, desired)),
-            BUTTON_TYPE if item >= 0 => buttons.push(Button { item, indicator, element: child, desired }),
+            BUTTON_TYPE if item >= 0 => buttons.push(Button { item, indicator, element: child, desired, at: axis.at(slot) }),
             BUTTON_TYPE => recycled += 1,
-            _ => others.push(class),
+            _ => {
+                others.push(class);
+                leading.push((child, slot));
+            }
         }
     }
     LAST_SCAN_MICROS.store(scan_began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -779,20 +845,49 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
         );
     }
 
-    let tray_len = tray.as_ref().map_or(0.0, |(_, len)| *len);
-    let begin = start.unwrap_or(0.0);
-    let window = Window::new(begin, (along - tray_len).max(begin), pitch);
+    let tray_len = tray.as_ref().map_or(0.0, |(_, _, len)| *len);
     let total = buttons.len() as i32;
+    // Where the list begins as Windows laid it out: the first of its buttons.
+    let list_at = buttons.iter().map(|button| button.at).fold(f64::INFINITY, f64::min);
+    // Where the Start button begins, the first item of the repeater; at the
+    // bar's end without one.
+    let first_at = starts.iter().copied().reduce(f64::min).unwrap_or(0.0);
+    // What comes before the buttons: the Start button, and on a horizontal
+    // bar the search box and Task View as well, as far as the list begins.
+    // `edge` is where the last of them ends.
+    let leading: Vec<(IDependencyObject, Rect)> = leading
+        .into_iter()
+        .filter(|(_, slot)| comes_before(*slot, axis, first_at, list_at))
+        .collect();
+    // Not past where the list begins, whatever XAML's single precision makes of the two.
+    let edge = leading.iter().map(|(_, slot)| axis.at(*slot) + axis.length(*slot)).reduce(f64::max).unwrap_or(0.0).min(list_at);
+    // How long that part is: what the native layout is given room for, from
+    // the bar's Start end.
+    let before_len = (edge - first_at).max(0.0);
+    let (begin, shift) = begins(edge, first_at, along - tray_len, pitch, total);
+    let window = Window::new(begin, (along - tray_len).max(begin), pitch);
     let running = buttons.iter().filter(|button| button.running()).count();
 
     // The tray goes back to the end of the bar as it is: the native layout put
     // it at the end of the room it was given. Before anything else, tray or no
     // buttons: without it the tray would be off the bar.
-    if let Some((tray, len)) = tray.as_ref() {
+    if let Some((tray, _, len)) = tray.as_ref() {
         if let Ok(ui) = tray.cast::<IUIElement>() {
             let rect = axis.slot(along - *len, axis.stretch(final_size, *len));
             let _ = ui.Arrange(rect);
             moved.push((item_index(&repeater_items, tray), rect));
+        }
+    }
+    // What comes before the buttons goes to the bar's Start end when the
+    // buttons need the room there (see `begins`): a centered bar's own answer
+    // to a list that outgrew its place.
+    if shift != 0.0 {
+        for (element, slot) in &leading {
+            if let Ok(ui) = element.cast::<IUIElement>() {
+                let rect = axis.shifted(*slot, shift);
+                let _ = ui.Arrange(rect);
+                moved.push((item_index(&repeater_items, element), rect));
+            }
         }
     }
     let Some(window) = window else {
@@ -815,7 +910,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
         Vec::new()
     };
     let now = unsafe { GetTickCount64() };
-    let (offset, drawn, log_it, brought, followed, active_line, indicators_line, ask) = {
+    let (offset, drawn, log_it, brought, followed, active_line, indicators_line, ask, arrow_state) = {
         let mut bars = crate::lock(&BARS);
         let known = bars.iter().position(|bar| bar.repeater == repeater);
         let seen_before = match known {
@@ -830,6 +925,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
                     length: along,
                     across: axis.across(final_size),
                     tray: tray_len,
+                    before: before_len,
                     buttons: total,
                     offset: 0.0,
                     drawing: Drawing::at(0.0),
@@ -841,6 +937,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
                     indicators: Vec::new(),
                     logged: 0,
                     indicators_logged: 0,
+                    arrows: arrows::State::default(),
                 });
                 Vec::new()
             }
@@ -890,6 +987,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
         bar.length = along;
         bar.across = axis.across(final_size);
         bar.tray = tray_len;
+        bar.before = before_len;
         bar.thread = GetCurrentThreadId();
         bar.buttons = total;
         // The list may have grown shorter under the window.
@@ -912,11 +1010,51 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
         let muted = frame || (looked && followed.is_none());
         let log_it = bar.logged <= ARRANGEMENTS_LOGGED || !muted || bar.quiet.is_multiple_of(50);
         bar.quiet += u64::from(muted);
-        (bar.offset, bar.drawing.drawn, log_it, brought, followed, active_line, indicators_line, ask)
+        // The arrows at the ends of the list follow what is drawn. Whether
+        // they are up at all is seen to outside a layout pass: when the
+        // settings change their mind, or they should be up and aren't.
+        let setting = config.overflow_arrows;
+        let arrows_pending = bar.arrows.pending
+            || setting != bar.arrows.wanted
+            || (setting && bar.arrows.up.is_none() && !bar.arrows.refused);
+        bar.arrows.wanted = setting;
+        bar.arrows.pending = arrows_pending;
+        bar.arrows.shown = arrows::ends(window, bar.drawing.drawn, total);
+        bar.arrows.places = arrows::places(axis, window, bar.across);
+        (
+            bar.offset,
+            bar.drawing.drawn,
+            log_it,
+            brought,
+            followed,
+            active_line,
+            indicators_line,
+            ask,
+            bar.arrows.clone(),
+        )
     };
-    // The frames of a move, or a later look at the active window.
-    if let Some(millis) = ask {
+    // The frames of a move, a later look at the active window, or the arrows
+    // to be put up or taken down.
+    if let Some(millis) = ask.or(arrow_state.pending.then_some(1)) {
         later(millis);
+    }
+    // The arrows follow what is drawn. What they were last set to stays with
+    // the bar: the copy they are drawn through is gone with the arrangement.
+    if let Some(mut up) = arrow_state.up.clone() {
+        let mut look = arrow_state.look;
+        let changed = unsafe { arrows::drawn(&mut up, &mut look, axis, arrow_state.shown, arrow_state.places) };
+        if let Some(bar) = crate::lock(&BARS).iter_mut().find(|bar| bar.repeater == repeater) {
+            bar.arrows.look = look;
+        }
+        for (end, changed) in ENDS.into_iter().zip(changed) {
+            if changed.is_some_and(|changed| changed.seen) {
+                crate::log_info!(
+                    "arrows: the {} arrow {}",
+                    if end == End::Before { "first" } else { "last" },
+                    if arrow_state.shown.at(end) { "comes out" } else { "goes back in" }
+                );
+            }
+        }
     }
     if let Some(line) = active_line {
         crate::log_info!("flow: the active window's button is now {line}");
@@ -946,8 +1084,10 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
     }
     let others_text = if others.is_empty() {
         String::new()
-    } else {
+    } else if shift == 0.0 {
         format!(" (and {others:?} left where the native layout put them)")
+    } else {
+        format!(" (and {others:?} moved with what comes before the buttons)")
     };
     let brought_text = if brought.is_empty() {
         String::new()
@@ -955,8 +1095,13 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
         format!("; brought into view: {brought:?}")
     };
     let followed_text = followed.map_or_else(String::new, |item| format!("; the active window's button {item} brought into view"));
+    let before_text = if shift == 0.0 {
+        String::new()
+    } else {
+        format!("; what comes before the buttons moved {shift:.0} to the bar's start end")
+    };
     let moving_text = if drawn == offset { String::new() } else { format!(" (drawn at {drawn:.0})") };
-    let laid_out = total as usize + usize::from(tray.is_some()) + usize::from(start.is_some());
+    let laid_out = total as usize + usize::from(tray.is_some()) + usize::from(!leading.is_empty());
     let missing = (items as usize).saturating_sub(laid_out);
     // An arrangement says what it did when the bar is new to the log or
     // something happened; scrolling alone is the wheel's line. A line per
@@ -981,7 +1126,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
     };
     if speak && log_it {
         crate::log_info!(
-            "flow: {items} items ({missing} with no button), {total} buttons ({running} running), {recycled} handed back, pitch {pitch}, window {:.0}..{:.0} fits {}, offset {:.0}{moving_text}: {shown_count} shown{others_text}{brought_text}{followed_text}\n     {text}",
+            "flow: {items} items ({missing} with no button), {total} buttons ({running} running), {recycled} handed back, pitch {pitch}, window {:.0}..{:.0} fits {}, offset {:.0}{moving_text}: {shown_count} shown{others_text}{brought_text}{followed_text}{before_text}\n     {text}",
             window.start,
             window.end,
             window.capacity(),
@@ -989,7 +1134,7 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
         );
     } else if speak {
         crate::log_info!(
-            "flow: {items} items ({missing} with no button), {total} buttons ({running} running), {recycled} handed back, pitch {pitch}, window {:.0}..{:.0} fits {}, offset {:.0}{moving_text}: {shown_count} shown{others_text}{brought_text}{followed_text}",
+            "flow: {items} items ({missing} with no button), {total} buttons ({running} running), {recycled} handed back, pitch {pitch}, window {:.0}..{:.0} fits {}, offset {:.0}{moving_text}: {shown_count} shown{others_text}{brought_text}{followed_text}{before_text}",
             window.start,
             window.end,
             window.capacity(),
@@ -1005,6 +1150,17 @@ pub unsafe fn arrange(context: *mut c_void, repeater: KeptRef, final_size: Size)
 /// How many turns of the wheel are logged before only every fiftieth is.
 const WHEELS_LOGGED: u32 = 40;
 static WHEEL_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// Where `notches` of the wheel ask the window to go from `offset`, each
+/// notch moving it `by`. A notch up brings buttons closer to the Start button,
+/// so the window goes back. A tilted wheel (`tilt`) is a horizontal bar's
+/// only, and is counted the other way round: its count grows to the right
+/// (WM_MOUSEHWHEEL), and tilted that way the list moves left, as a page
+/// scrolled sideways does.
+fn turned(offset: f64, notches: i32, tilt: bool, by: f64) -> f64 {
+    let toward_start = if tilt { notches.saturating_neg() } else { notches };
+    offset - f64::from(toward_start) * by
+}
 
 /// A wheel turned `notches` over the bar on XAML thread `thread`, the pointer
 /// at `point` on the screen. A tilted wheel (`tilt`) is a horizontal bar's
@@ -1027,8 +1183,8 @@ pub fn wheel(thread: u32, point: POINT, notches: i32, tilt: bool) -> Option<Kept
     // A notch up brings buttons closer to the Start button: the window goes
     // back. With the wheel inverted in the settings, a notch down does.
     let notches = if config.invert { -notches } else { notches };
-    let asked = bar.offset - f64::from(notches) * f64::from(config.buttons_per_notch) * bar.window.pitch;
-    aim(bar, bar.window, asked, bar.buttons, &config, unsafe { GetTickCount64() });
+    let by = f64::from(config.buttons_per_notch) * bar.window.pitch;
+    aim(bar, bar.window, turned(bar.offset, notches, tilt, by), bar.buttons, &config, unsafe { GetTickCount64() });
     let moved = bar.drawing.drawn != before || bar.drawing.moving.is_some();
     if log_it {
         let (x, y) = unsafe { bar.place(point) };
@@ -1042,8 +1198,138 @@ pub fn wheel(thread: u32, point: POINT, notches: i32, tilt: bool) -> Option<Kept
     moved.then_some(bar.repeater)
 }
 
+/// A click at `point` on the screen over a bar on XAML thread `thread`: on one
+/// of its arrows, the window goes straight to the end of the list it points
+/// at. The repeater to arrange again, if it moved.
+pub fn click(thread: u32, point: POINT) -> Option<KeptRef> {
+    let mut bars = crate::lock(&BARS);
+    let bar = bars.iter_mut().find(|bar| bar.thread == thread && bar.arrows.up.is_some() && unsafe { bar.holds(point) })?;
+    let (x, y) = unsafe { bar.place(point) };
+    let end = ENDS.into_iter().find(|end| arrows::holds(bar.arrows.places[end.index()], bar.arrows.shown.at(*end), x, y))?;
+    let config = config::current();
+    let before = bar.offset;
+    let target = arrows::leap(bar.window, bar.buttons, end);
+    aim(bar, bar.window, target, bar.buttons, &config, unsafe { GetTickCount64() });
+    crate::log_info!(
+        "arrows: a click on the {} arrow at ({x:.0},{y:.0}): offset {before:.0} -> {:.0}",
+        if end == End::Before { "first" } else { "last" },
+        bar.offset
+    );
+    (bar.offset != before || bar.drawing.moving.is_some()).then_some(bar.repeater)
+}
+
+/// Puts the arrows up, or takes them down, where the settings changed their
+/// mind about them: for the bars of XAML thread `thread`, outside any layout
+/// pass (which an arrangement is). The repeaters of the bars that were seen
+/// to, to arrange again.
+pub fn attend(thread: u32) -> Vec<KeptRef> {
+    let mut again = Vec::new();
+    loop {
+        // One bar at a time, and nothing held while XAML is called.
+        let seen = crate::lock(&BARS).iter_mut().find(|bar| bar.thread == thread && bar.arrows.pending).map(|bar| {
+            bar.arrows.pending = false;
+            (bar.repeater, bar.axis, bar.across, bar.arrows.wanted, bar.arrows.refused, std::mem::take(&mut bar.arrows.up))
+        });
+        let Some((repeater, axis, across, setting, refused, up)) = seen else {
+            break;
+        };
+        let (up, refused) = see_to(&repeater, axis, across, setting, refused, up);
+        if let Some(bar) = crate::lock(&BARS).iter_mut().find(|bar| bar.repeater == repeater) {
+            // Up before and not now, or the other way: the bar arranges again.
+            if bar.arrows.up.is_some() != up.is_some() {
+                again.push(bar.repeater);
+                // Arrows newly up were never set anything.
+                bar.arrows.look = [Look::HIDDEN; ARROWS];
+            }
+            bar.arrows.up = up;
+            bar.arrows.refused = refused;
+        }
+    }
+    again
+}
+
+/// What becomes of a bar's arrows once the settings are looked at: `setting`
+/// is what they say, `refused` whether the arrows were given up on (the
+/// taskbar's tree isn't one they fit, or the host didn't get past putting
+/// them up), which lasts until they are turned off and on again. They are
+/// given back with the refusal as it stands.
+fn see_to(repeater: &KeptRef, axis: Axis, across: f64, setting: bool, refused: bool, up: Option<arrows::Attached>) -> (Option<arrows::Attached>, bool) {
+    if !setting {
+        if let Some(up) = up {
+            // Off by someone's will: the last try is no fault to remember.
+            arrows::given_up(&crate::log::dir());
+            unsafe { up.take_down() };
+            crate::log_info!("arrows: taken down");
+        }
+        return (None, false);
+    }
+    if refused || up.is_some() {
+        return (up, refused);
+    }
+    let dir = crate::log::dir();
+    if !arrows::may_try(&dir) {
+        arrows::given_up(&dir);
+        crate::log_error!("arrows: the host started over while they were being put up: off until turned off and on again");
+        return (None, true);
+    }
+    let Some(element) = repeater.get::<IDependencyObject>() else {
+        return (None, true);
+    };
+    match unsafe { arrows::put_up(element, axis, across) } {
+        Ok(up) => {
+            arrows::trying(&dir);
+            (Some(up), false)
+        }
+        Err(why) => {
+            arrows::given_up(&dir);
+            crate::log_error!("arrows: not put up: {why}");
+            (None, true)
+        }
+    }
+}
+
+/// The mod is stopping: the arrows of the bars on XAML thread `thread` come
+/// out of the taskbar, which would keep them as they last were. Runs on that
+/// thread, from the message hook.
+pub fn withdraw(thread: u32) {
+    let taken: Vec<arrows::Attached> = crate::lock(&BARS)
+        .iter_mut()
+        .filter(|bar| bar.thread == thread)
+        .filter_map(|bar| std::mem::take(&mut bar.arrows.up))
+        .collect();
+    if taken.is_empty() {
+        return;
+    }
+    // The mod's own will, not a fall: the last try is no fault to remember.
+    arrows::given_up(&crate::log::dir());
+    for up in taken {
+        unsafe { up.take_down() };
+    }
+    crate::log_info!("arrows: taken down on thread {thread}: the mod is stopping");
+}
+
+/// The XAML threads whose bars have arrows up: the ones to tell before the
+/// hook that tells them is gone.
+pub fn threads_with_arrows() -> Vec<u32> {
+    crate::lock(&BARS).iter().filter(|bar| bar.arrows.up.is_some()).map(|bar| bar.thread).collect()
+}
+
+/// Whether any bar still has arrows up.
+pub fn arrows_up() -> bool {
+    crate::lock(&BARS).iter().any(|bar| bar.arrows.up.is_some())
+}
+
 /// The bar is gone (its repeater left the tree): nothing left to scroll.
 pub fn forget(repeater: KeptRef) {
+    let arrows = {
+        let mut bars = crate::lock(&BARS);
+        bars.iter().position(|bar| bar.repeater == repeater).and_then(|at| std::mem::take(&mut bars[at].arrows.up))
+    };
+    // The panel they were added to goes with the list. Their references are
+    // let go once the tree walk reporting the removal is over.
+    if let Some(up) = arrows {
+        crate::release::later(move || unsafe { up.take_down() });
+    }
     let mut bars = crate::lock(&BARS);
     bars.retain(|bar| bar.repeater != repeater);
     if bars.is_empty() {
@@ -1289,5 +1575,131 @@ mod tests {
         let endless = Size { Width: f32::INFINITY, Height: f32::INFINITY };
         assert_eq!(fitted(endless, BAR), endless, "what can't be measured can't be fitted");
         assert_eq!(fitted(Size { Width: -1.0, Height: 10.0 }, BAR), Size { Width: 0.0, Height: 10.0 });
+    }
+
+    #[test]
+    fn a_tilt_to_the_right_shows_what_is_to_the_right_of_the_list() {
+        let notch = 3.0 * 44.0;
+        // A notch up brings buttons closer to the Start button: the window
+        // goes back, whatever way the bar runs.
+        assert_eq!(turned(5.0 * 44.0, 1, false, notch), 2.0 * 44.0, "a notch up");
+        assert_eq!(turned(2.0 * 44.0, -2, false, notch), 8.0 * 44.0, "two notches down");
+        // A tilt is counted the other way round (WM_MOUSEHWHEEL's delta grows
+        // to the right): tilted to the right, the list moves left, as a page
+        // scrolled sideways does. Tilted to the left, closer to the Start.
+        assert_eq!(turned(5.0 * 44.0, 1, true, notch), 8.0 * 44.0, "a tilt to the right");
+        assert_eq!(turned(5.0 * 44.0, -1, true, notch), 2.0 * 44.0, "a tilt to the left");
+        // Past either end is left for the window to settle, where the list is known.
+        assert_eq!(turned(0.0, 1, false, notch), -notch, "a notch up at the very top asks for less than nothing");
+    }
+
+    #[test]
+    fn a_bar_is_known_by_which_way_it_is_long() {
+        assert_eq!(Axis::of(BAR), Axis::Vertical, "48 by 1728: the Start button on top");
+        assert_eq!(Axis::of(Size { Width: 1280.0, Height: 48.0 }), Axis::Horizontal, "1280 by 48: the Start button at the left");
+    }
+
+    /// The window is read off the native arrangement's slots along the bar: it
+    /// runs from the Start button's far edge to the tray's. Along a horizontal
+    /// bar a slot's length is its width, not its height.
+    #[test]
+    fn a_slot_is_read_along_the_bar_whichever_way_it_runs() {
+        // A horizontal bar 1280 long: the Start button in the middle of it, the tray at the right end.
+        let start = Rect { X: 300.0, Y: 0.0, Width: 60.0, Height: 48.0 };
+        let tray = Rect { X: 1180.0, Y: 0.0, Width: 100.0, Height: 48.0 };
+        let (axis, along) = (Axis::Horizontal, 1280.0);
+        let begin = axis.at(start) + axis.length(start);
+        let tray_len = axis.length(tray);
+        assert_eq!((begin, tray_len), (360.0, 100.0));
+        let stretch = Window::new(begin, (along - tray_len).max(begin), 44.0).unwrap();
+        assert_eq!((stretch.start, stretch.end, stretch.capacity()), (360.0, 1180.0, 18));
+
+        // The bar on this machine: the Start button 55 long on top, the tray 368 long at the bottom.
+        let top = Rect { X: 0.0, Y: 0.0, Width: 48.0, Height: 55.0 };
+        let bottom = Rect { X: 0.0, Y: 1360.0, Width: 48.0, Height: 368.0 };
+        let begin = Axis::Vertical.at(top) + Axis::Vertical.length(top);
+        let tray_len = Axis::Vertical.length(bottom);
+        assert_eq!(
+            Window::new(begin, (1728.0 - tray_len).max(begin), 44.0).unwrap(),
+            window(),
+            "the stretch as this machine's bar has it"
+        );
+    }
+
+    /// What comes before the buttons is moved along the bar, not across it.
+    #[test]
+    fn what_comes_before_the_buttons_is_moved_along_the_bar() {
+        // The Start button of a centered bar, 45 long, as Windows left it.
+        let start = Rect { X: 760.8, Y: 0.0, Width: 44.8, Height: 48.0 };
+        assert_eq!(
+            Axis::Horizontal.shifted(start, -760.8),
+            Rect { X: 0.0, Y: 0.0, Width: 44.8, Height: 48.0 },
+            "to the left end of the bar"
+        );
+        let top = Rect { X: 0.0, Y: 0.0, Width: 48.0, Height: 55.0 };
+        assert_eq!(Axis::Vertical.shifted(top, 0.0), top, "not moved: as it was");
+        assert_eq!(
+            Axis::Vertical.shifted(Rect { X: 0.0, Y: 100.0, Width: 48.0, Height: 55.0 }, -60.0),
+            Rect { X: 0.0, Y: 40.0, Width: 48.0, Height: 55.0 },
+            "up a vertical bar"
+        );
+    }
+
+    /// A horizontal bar 1922 long, as a Windows Sandbox had it on 20/12/2026
+    /// with its buttons centered: the Start button, a search box and Task View
+    /// before the buttons, 312 long together; the tray 240 long at the right
+    /// end. The numbers are rounded to halves, to compare them exactly.
+    const WIDE: f64 = 1921.5;
+    const BEFORE_TRAY: f64 = WIDE - 240.0;
+    /// ...with two buttons, Windows centers the whole: the Start button at
+    /// 760.5, the list beginning at 1072.5.
+    const CENTERED_START: f64 = 760.5;
+    const CENTERED_LIST: f64 = 1072.5;
+
+    #[test]
+    fn a_centered_bar_keeps_its_place_while_the_buttons_fit_after_it() {
+        assert_eq!(begins(CENTERED_LIST, CENTERED_START, BEFORE_TRAY, 44.0, 2), (CENTERED_LIST, 0.0));
+        // 13 fit between it and the tray (1681.5 - 1072.5 = 609).
+        assert_eq!(begins(CENTERED_LIST, CENTERED_START, BEFORE_TRAY, 44.0, 13), (CENTERED_LIST, 0.0), "as many as fit");
+    }
+
+    /// On 20/12/2026, with 22 buttons the window had shrunk to 1653..1682:
+    /// the Start button had drifted to the tray as the list grew, and no
+    /// button was in view.
+    #[test]
+    fn a_centered_bar_goes_to_its_start_end_when_the_buttons_no_longer_fit_after_it() {
+        // Fourteen don't fit after a Start button at 760.5: as Windows does when the centered list outgrows its room, the whole goes to the left end, and the buttons have all the room there is.
+        assert_eq!(begins(CENTERED_LIST, CENTERED_START, BEFORE_TRAY, 44.0, 14), (312.0, -CENTERED_START));
+        // However far along the list had drifted: the Start button's place decides.
+        assert_eq!(begins(1652.5, 1340.5, BEFORE_TRAY, 44.0, 22), (312.0, -1340.5));
+        assert!(Window::new(312.0, BEFORE_TRAY, 44.0).unwrap().capacity() >= 22, "and there they fit");
+        // Past what the bar holds even then, it is still at the left end: the most buttons in view.
+        assert_eq!(begins(CENTERED_LIST, CENTERED_START, BEFORE_TRAY, 44.0, 80), (312.0, -CENTERED_START));
+    }
+
+    #[test]
+    fn a_bar_that_lines_its_buttons_up_from_its_end_moves_nothing() {
+        // This machine's: the Start button on top, 55 long. The list overflows and everything stays.
+        assert_eq!(begins(55.0, 0.0, 1360.0, 44.0, 80), (55.0, 0.0));
+        assert_eq!(begins(55.0, 0.0, 1360.0, 44.0, 20), (55.0, 0.0));
+        assert_eq!(begins(0.0, 0.0, 1360.0, 44.0, 20), (0.0, 0.0), "no Start button seen");
+    }
+
+    /// Only what lies between the Start button and the list is part of what
+    /// comes before the buttons. The bar's own background, or anything that
+    /// runs on past the list, is not: on 20/12/2026 it would have set the
+    /// window's beginning past the end of the bar.
+    #[test]
+    fn only_what_lies_between_the_start_button_and_the_list_comes_before_the_buttons() {
+        // The centered bar as Windows left it: the Start button, the search box, Task View, then the list.
+        let (start, search, view, list) = (760.8, 805.6, 1028.8, 1072.8);
+        let at = |x: f64, wide: f64| Rect { X: x as f32, Y: 0.0, Width: wide as f32, Height: 48.0 };
+        assert!(comes_before(at(start, 44.8), Axis::Horizontal, start, list), "the Start button");
+        assert!(comes_before(at(search, 224.0), Axis::Horizontal, start, list), "the search box, of the tray's class");
+        assert!(comes_before(at(view, 44.0), Axis::Horizontal, start, list), "Task View");
+        assert!(!comes_before(at(0.0, 1921.6), Axis::Horizontal, start, list), "the bar's background: over the whole of it");
+        assert!(!comes_before(at(0.0, 500.0), Axis::Horizontal, start, list), "something before the Start button");
+        assert!(!comes_before(Axis::parked(Size { Width: 44.0, Height: 48.0 }), Axis::Horizontal, start, list), "parked off the bar");
+        assert!(comes_before(at(0.0, 55.0), Axis::Vertical, 0.0, 55.0), "this machine's Start button, on top: read along y");
     }
 }

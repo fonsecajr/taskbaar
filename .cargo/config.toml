@@ -1,0 +1,9 @@
+# The C runtime goes inside every binary Taskbaar ships. A Windows as it comes
+# has no VCRUNTIME140.dll, and without it none of the programs starts: the
+# control program, the watcher and the test windows die with "The code
+# execution cannot proceed because VCRUNTIME140.dll was not found", and the mod
+# itself does not load into explorer.exe. Seen in a Windows Sandbox on
+# 20/12/2026; the machines where it worked had the runtime installed by
+# something else.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

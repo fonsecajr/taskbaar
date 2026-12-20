@@ -44,6 +44,10 @@ pub struct Config {
     pub running_first: bool,
     /// The active window's button is brought into view when the active window changes.
     pub follow_active: bool,
+    /// A chevron at each end of the list where buttons are out of view, for
+    /// as long as they are; a click on one goes straight to that end of the
+    /// list (see `arrows`).
+    pub overflow_arrows: bool,
     /// How many buttons one wheel notch moves the window.
     pub buttons_per_notch: i32,
     /// A notch down goes toward the Start button.
@@ -65,6 +69,7 @@ impl Config {
     const DEFAULT: Self = Self {
         running_first: true,
         follow_active: true,
+        overflow_arrows: true,
         buttons_per_notch: 3,
         invert: false,
         animation_ms: 0,
@@ -74,8 +79,8 @@ impl Config {
 
     fn describe(&self) -> String {
         format!(
-            "running_first={} follow_active={} buttons_per_notch={} invert={} animation_ms={} pace_ms={} log={}",
-            self.running_first, self.follow_active, self.buttons_per_notch, self.invert, self.animation_ms, self.pace_ms,
+            "running_first={} follow_active={} overflow_arrows={} buttons_per_notch={} invert={} animation_ms={} pace_ms={} log={}",
+            self.running_first, self.follow_active, self.overflow_arrows, self.buttons_per_notch, self.invert, self.animation_ms, self.pace_ms,
             self.log
         )
     }
@@ -202,6 +207,10 @@ fn parse(text: &str, previous: Config) -> (Config, Vec<String>) {
                 Some(found) => config.follow_active = found,
                 None => unknown.push(numbered("follow_active needs true or false")),
             },
+            ("taskbar", "overflow_arrows") => match boolean(value) {
+                Some(found) => config.overflow_arrows = found,
+                None => unknown.push(numbered("overflow_arrows needs true or false")),
+            },
             ("scroll", "buttons_per_notch") => match as_whole().filter(|found| (1..=MOST_BUTTONS_PER_NOTCH).contains(found)) {
                 Some(found) => own_buttons = Some(found),
                 None => unknown.push(numbered("buttons_per_notch needs a number from 1 to 20")),
@@ -276,6 +285,7 @@ mod tests {
             [taskbar]\n\
             running_first = false   # fixados e abertos na ordem do Windows\n\
             follow_active = TRUE\n\
+            overflow_arrows = false\n\
             [scroll]\n\
             buttons_per_notch = 5\n\
             invert = true\n\
@@ -285,8 +295,18 @@ mod tests {
         assert_eq!(unknown, Vec::<String>::new());
         assert_eq!(
             config,
-            Config { running_first: false, follow_active: true, buttons_per_notch: 5, invert: true, animation_ms: 150, pace_ms: 120, log: false }
+            Config { running_first: false, follow_active: true, overflow_arrows: false, buttons_per_notch: 5, invert: true, animation_ms: 150, pace_ms: 120, log: false }
         );
+    }
+
+    #[test]
+    fn the_arrows_are_on_unless_the_file_turns_them_off() {
+        let (config, unknown) = parse("[taskbar]\noverflow_arrows = false\n", Config::default());
+        assert_eq!((config, unknown.as_slice()), (Config { overflow_arrows: false, ..Config::default() }, &[] as &[String]));
+        assert!(!parse("[taskbar]\noverflow_arrows = false\n", config).0.overflow_arrows, "a file that says nothing keeps what was");
+        assert_eq!(parse("[scroll]\noverflow_arrows = true\n", Config::default()).1, vec!["line 2: [scroll] overflow_arrows".to_string()], "another section's is not this one");
+        let (config, unknown) = parse("[taskbar]\noverflow_arrows = true\n", Config { overflow_arrows: false, ..Config::default() });
+        assert!(config.overflow_arrows && unknown.is_empty(), "and back on");
     }
 
     #[test]

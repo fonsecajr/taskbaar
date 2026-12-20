@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use taskbaar_ctl::{inject, install, opt, resolve_dll, safe, selftest, watch};
+use taskbaar_ctl::{autostart, inject, install, opt, resolve_dll, safe, selftest, watch};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,6 +53,7 @@ fn main() -> ExitCode {
             Some("watch") => watch::run(),
             Some("install") => cmd_install(rest),
             Some("uninstall") => cmd_uninstall(),
+            Some("autostart") => cmd_autostart(rest),
             Some("safe-mode") => cmd_safe_mode(rest),
             Some("selftest") => cmd_selftest(),
             Some(other) => {
@@ -95,6 +96,7 @@ fn print_usage() {
         "taskbaar-ctl: controls the Taskbaar taskbar mod\n\n\
          taskbaar-ctl install [--dll <path>]            have Windows load the mod at every sign-in\n\
          taskbaar-ctl uninstall                         stop that, deactivate the mod, remove the copies\n\
+         taskbaar-ctl autostart on|off|status           whether Taskbaar comes up at sign-in\n\
          taskbaar-ctl inject [--force] [--probe] [--dll <path>]   load the mod into explorer.exe\n\
          taskbaar-ctl eject                             deactivate the mod\n\
          taskbaar-ctl status                            what the mod is up to\n\
@@ -227,6 +229,7 @@ fn cmd_status(args: &[String]) -> u32 {
     } else {
         println!("safe-mode: off");
     }
+    println!("start with Windows: {}", autostart::shown());
     let pid = match target(args) {
         Ok(pid) => pid,
         Err(err) => {
@@ -329,6 +332,32 @@ fn cmd_log(args: &[String]) -> u32 {
                 printed = lines.len();
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+    }
+}
+
+/// The start-with-Windows option: turned on (for this build's installed
+/// watcher), turned off, or told as it is.
+fn cmd_autostart(args: &[String]) -> u32 {
+    let told = match args.first().map(String::as_str) {
+        Some("on") => autostart::installed()
+            .ok_or_else(|| String::from("this build isn't installed, so there is no watcher of it for Windows to start: run `taskbaar-ctl install` first"))
+            .and_then(|watcher| autostart::turn_on(&autostart::command(&watcher))),
+        Some("off") => autostart::turn_off(),
+        Some("status") | None => Ok(format!("start with Windows: {}", autostart::shown())),
+        Some(other) => {
+            println!("unknown autostart command: {other}");
+            return 1;
+        }
+    };
+    match told {
+        Ok(told) => {
+            println!("{told}");
+            0
+        }
+        Err(err) => {
+            println!("error: {err}");
+            1
         }
     }
 }
