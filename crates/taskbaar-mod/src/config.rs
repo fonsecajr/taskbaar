@@ -46,7 +46,8 @@ pub struct Config {
     pub follow_active: bool,
     /// A chevron at each end of the list where buttons are out of view, for
     /// as long as they are; a click on one goes straight to that end of the
-    /// list (see `arrows`).
+    /// list (see `arrows`). Off unless the file turns them on: there is no
+    /// other place to (André, 20/12/2026).
     pub overflow_arrows: bool,
     /// How many buttons one wheel notch moves the window.
     pub buttons_per_notch: i32,
@@ -69,7 +70,7 @@ impl Config {
     const DEFAULT: Self = Self {
         running_first: true,
         follow_active: true,
-        overflow_arrows: true,
+        overflow_arrows: false,
         buttons_per_notch: 3,
         invert: false,
         animation_ms: 0,
@@ -299,14 +300,17 @@ mod tests {
         );
     }
 
+    /// André, 20/12/2026: "As setas deve ser uma opção defaut off nas
+    /// configurações em toml apenas".
     #[test]
-    fn the_arrows_are_on_unless_the_file_turns_them_off() {
-        let (config, unknown) = parse("[taskbar]\noverflow_arrows = false\n", Config::default());
-        assert_eq!((config, unknown.as_slice()), (Config { overflow_arrows: false, ..Config::default() }, &[] as &[String]));
-        assert!(!parse("[taskbar]\noverflow_arrows = false\n", config).0.overflow_arrows, "a file that says nothing keeps what was");
+    fn the_arrows_are_off_unless_the_file_turns_them_on() {
+        assert!(!Config::default().overflow_arrows, "off by default");
+        assert!(!parse("[taskbar]\nrunning_first = true\n", Config::default()).0.overflow_arrows, "a file that says nothing leaves them off");
+        let (config, unknown) = parse("[taskbar]\noverflow_arrows = true\n", Config::default());
+        assert_eq!((config, unknown.as_slice()), (Config { overflow_arrows: true, ..Config::default() }, &[] as &[String]));
         assert_eq!(parse("[scroll]\noverflow_arrows = true\n", Config::default()).1, vec!["line 2: [scroll] overflow_arrows".to_string()], "another section's is not this one");
-        let (config, unknown) = parse("[taskbar]\noverflow_arrows = true\n", Config { overflow_arrows: false, ..Config::default() });
-        assert!(config.overflow_arrows && unknown.is_empty(), "and back on");
+        let (config, unknown) = parse("[taskbar]\noverflow_arrows = false\n", config);
+        assert!(!config.overflow_arrows && unknown.is_empty(), "and back off");
     }
 
     #[test]

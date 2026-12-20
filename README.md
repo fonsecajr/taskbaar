@@ -14,9 +14,10 @@ Taskbaar is an independent project. Microsoft PowerToys is a separate project.
 - **Running apps come first**, right after Start; pinned-only apps follow.
 - **The view stays where you left it.** A newly opened app is brought into
   view, and so is the active window when it changes.
-- **Arrows mark where the list goes on.** A chevron shows at an end of the
-  list only while buttons are hidden there; click it to go straight to that
-  end of the list.
+- **Optional arrows mark where the list goes on** (off by default; turn on
+  `overflow_arrows` in `config.toml`). A chevron shows at an end of the list
+  only while buttons are hidden there; click it to go straight to that end
+  of the list.
 - **Right-click menus and thumbnails open next to the button**, even when the
   taskbar is scrolled.
 - Works with a vertical or a horizontal taskbar, its buttons centered or at
@@ -57,7 +58,7 @@ the command.
 |---|---|---|
 | `[taskbar] running_first` | `true` | Running apps right after Start. `false` keeps the Windows order. |
 | `[taskbar] follow_active` | `true` | Bring the active window's button into view when the active window changes. |
-| `[taskbar] overflow_arrows` | `true` | A chevron at each end of the list where buttons are out of view, for as long as they are. Click it to go straight to that end of the list. |
+| `[taskbar] overflow_arrows` | `false` | A chevron at each end of the list where buttons are out of view, for as long as they are. Click it to go straight to that end of the list. Off by default, and only set here (not in the tray menu). |
 | `[scroll] speed` | `"medium"` | `"slow"` (1 button per notch, at most one notch every 150 ms), `"medium"` (3 buttons, 80 ms) or `"fast"` (6 buttons, 40 ms). |
 | `[scroll] buttons_per_notch` | `3` | Buttons per wheel notch (1 to 20). Overrides the speed. |
 | `[scroll] pace_ms` | `80` | Shortest time between two notches, in ms (0 to 1000). Tames smooth-scrolling mice. Overrides the speed. |

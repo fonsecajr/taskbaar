@@ -10,9 +10,10 @@ encolher botões e passa a rolar quando não cabe tudo.
 - **Programas em execução logo abaixo do Iniciar**; os só fixados vêm atrás.
 - **A visão fica onde você deixou.** Um programa que acaba de abrir é mostrado;
   a janela ativa é trazida para a tela quando ela muda (se estiver fora).
-- **Setas dizem onde a lista continua.** Um chevron aparece numa ponta da
-  lista só enquanto houver botões escondidos ali; clicar nele vai direto àquele
-  fim da lista.
+- **Setas opcionais dizem onde a lista continua** (desligadas por padrão; ligue
+  `overflow_arrows` no `config.toml`). Um chevron aparece numa ponta da lista
+  só enquanto houver botões escondidos ali; clicar nele vai direto àquele fim
+  da lista.
 - Barra na vertical ou na horizontal: o mesmo código, o eixo trocado; na
   horizontal, com os botões centralizados ou à esquerda.
 
@@ -72,7 +73,7 @@ entende é ignorada e anotada no log; o valor anterior continua valendo.
 |---|---|---|
 | `[taskbar] running_first` | `true` | Programas em execução logo abaixo do Iniciar. `false` = não mover os abertos: tudo na ordem do Windows. |
 | `[taskbar] follow_active` | `true` | Levar o botão da janela ativa para a tela quando a janela ativa muda. |
-| `[taskbar] overflow_arrows` | `true` | Um chevron em cada ponta da lista onde houver botões fora da vista, só enquanto houver. Clicar nele vai direto àquele fim da lista. |
+| `[taskbar] overflow_arrows` | `false` | Um chevron em cada ponta da lista onde houver botões fora da vista, só enquanto houver. Clicar nele vai direto àquele fim da lista. Desligado por padrão, e só se liga aqui (não no menu da bandeja). |
 | `[scroll] speed` | `"media"` | Velocidade da roda: `"lenta"` (1 botão por passo, um passo a cada 150 ms no máximo), `"media"` (3 botões, 80 ms) ou `"rapida"` (6 botões, 40 ms). `buttons_per_notch` e `pace_ms` próprios vencem a velocidade. |
 | `[scroll] buttons_per_notch` | `3` | Quantos botões cada passo da roda pula (1 a 20). |
 | `[scroll] invert` | `false` | Roda para baixo vai em direção ao Iniciar. |
